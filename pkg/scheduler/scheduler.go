@@ -1906,7 +1906,10 @@ func (s *Scheduler) getAssignments(ctx context.Context, log logr.Logger, wl *wor
 
 // computeAssignmentPlan runs the flavor assigner and the assignment planner of
 // the ClusterQueue for the workload, falling back to partial admission when the
-// workload cannot fit in full.
+// workload cannot fit in full. When PartialPreemption is enabled and the full
+// request only fits by fully evicting a victim, it also tries a reduced preemptor
+// count that can fit with victim shrink (or without preemption) before keeping
+// that full-eviction plan.
 func (s *Scheduler) computeAssignmentPlan(ctx context.Context, log logr.Logger, wl *workload.Info, snap *schdcache.Snapshot) (assignment.Plan, error) {
 	cq := snap.ClusterQueue(wl.ClusterQueue)
 	// The flavor scan resumes from the progress recorded in FlavorScanState, so it has to be
@@ -1934,7 +1937,20 @@ func (s *Scheduler) computeAssignmentPlan(ctx context.Context, log logr.Logger, 
 	initialAssignment := flvAssigner.AssignFlavors(ctx, log, nil)
 	assignmentPlan := planner.Plan(ctx, &initialAssignment)
 
-	if !assignmentPlan.CanFit() && assignmentPlan.Error == nil && workload.MinCountsUsable(wl.Obj) {
+	// Partial admission (MinCount reducer) normally runs only when the full request
+	// cannot fit. That skips the reducer when the full ~N count can fit by fully
+	// evicting a PartialPreemption victim — which is the Fair Sharing flip we see
+	// when two elastic Serve jobs each want ~38 GPUs. Prefer a reduced preemptor
+	// count that fits with victim shrink (or without preemption) before accepting
+	// a full-eviction plan; keep full eviction only if no useful reduced plan exists.
+	minCountsUsable := assignmentPlan.Error == nil && workload.MinCountsUsable(wl.Obj)
+	rejectFullEvictionInReducer := minCountsUsable &&
+		features.Enabled(features.PartialPreemption) &&
+		assignmentPlan.CanFit() &&
+		planFullyEvicts(assignmentPlan)
+	runPartialAdmission := minCountsUsable && (!assignmentPlan.CanFit() || rejectFullEvictionInReducer)
+
+	if runPartialAdmission {
 		// bestPA is tracked here, not returned by fitsFn(), so it can't drift from
 		// the counts Reduce returns.
 		var bestPartialPlan *assignment.Plan
@@ -1945,6 +1961,12 @@ func (s *Scheduler) computeAssignmentPlan(ctx context.Context, log logr.Logger, 
 				// waiting for residual Pods unless it fits without preemption.
 				if assignmentPlan.Assignment.WaitingForResidualTASPods &&
 					partialPlan.Assignment.RepresentativeMode() == flavorassigner.Preempt {
+					return false
+				}
+				// When the full request already fitted via full eviction, only accept
+				// a reduced plan that does not fully evict (Fit, or PartialPreemption
+				// shrink only). Full eviction remains the outer fallback.
+				if rejectFullEvictionInReducer && planFullyEvicts(partialPlan) {
 					return false
 				}
 				bestPartialPlan = &partialPlan
@@ -1968,6 +1990,25 @@ func (s *Scheduler) computeAssignmentPlan(ctx context.Context, log logr.Logger, 
 		assignmentPlan.Assignment.ResolveNoFitReason(cq)
 	}
 	return assignmentPlan, assignmentPlan.Error
+}
+
+
+// planFullyEvicts reports whether the plan admits by preempting at least one
+// victim entirely (PartialPreemption unset). A plan that only shrinks victims
+// or that Fits without preemption returns false.
+func planFullyEvicts(p assignment.Plan) bool {
+	if p.Error != nil || p.Assignment == nil {
+		return false
+	}
+	if p.Assignment.RepresentativeMode() != flavorassigner.Preempt {
+		return false
+	}
+	for _, t := range p.PreemptionTargets {
+		if t != nil && t.PartialPreemption == nil {
+			return true
+		}
+	}
+	return false
 }
 
 // effectiveReducerPodSets swaps in the live predecessor's granted count (by PodSet name) as the

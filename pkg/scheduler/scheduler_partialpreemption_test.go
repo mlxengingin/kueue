@@ -877,6 +877,111 @@ func TestScheduleForPartialPreemption(t *testing.T) {
 				"a": {"default/in"},
 			},
 		},
+
+		"prefer shrink and partial admit over full eviction of a PartialPreemption victim": {
+			// CQ has 5 CPUs; victim holds all 5 with floor 2 (can free at most 3).
+			// Incoming asks for 5 with MinCount 1. The full ask only fits by fully
+			// evicting the victim; a reduced ask of 3 fits by shrinking the victim
+			// to its floor. With PartialPreemption + PartialAdmission, prefer the
+			// shrink+partial path over full-eviction CanFit.
+			featureGates: map[featuregate.Feature]bool{
+				features.PartialPreemption: true,
+				features.PartialAdmission:  true,
+			},
+			additionalClusterQueues: []kueue.ClusterQueue{
+				*utiltestingapi.MakeClusterQueue("a").
+					Cohort("cohort").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "5").Obj()).
+					Preemption(cohortPreemption).
+					Obj(),
+			},
+			workloads: []kueue.Workload{
+				*utiltestingapi.MakeWorkload("v", "default").
+					Queue("a").
+					Annotation(constants.PartialPreemptionAnnotation, "true").
+					Priority(0).
+					PodSets(*utiltestingapi.MakePodSet("main", 5).
+						Request(corev1.ResourceCPU, "1").
+						PartialPreemptionMinRetainedCount(2).
+						Obj()).
+					SimpleReserveQuota("a", "default", now).
+					Obj(),
+				*utiltestingapi.MakeWorkload("in", "default").
+					UID("wl-in").
+					Queue("a").
+					Priority(1).
+					PodSets(*utiltestingapi.MakePodSet("main", 5).
+						SetMinimumCount(1).
+						Request(corev1.ResourceCPU, "1").
+						Obj()).
+					Obj(),
+			},
+			wantWorkloads: []kueue.Workload{
+				*utiltestingapi.MakeWorkload("in", "default").
+					UID("wl-in").
+					Queue("a").
+					Priority(1).
+					PodSets(*utiltestingapi.MakePodSet("main", 5).
+						SetMinimumCount(1).
+						Request(corev1.ResourceCPU, "1").
+						Obj()).
+					Condition(metav1.Condition{
+						Type:               kueue.WorkloadQuotaReserved,
+						Status:             metav1.ConditionFalse,
+						Reason:             kueue.WorkloadQuotaReservedReasonWaitingForPreemptedWorkloads,
+						Message:            "couldn't assign flavors to pod set main: insufficient unused quota for cpu in flavor default, 3 more needed. Pending the preemption of 1 workload(s)",
+						LastTransitionTime: metav1.NewTime(now),
+					}).
+					Condition(metav1.Condition{
+						Type:               kueue.WorkloadAdmitted,
+						Status:             metav1.ConditionFalse,
+						Reason:             kueue.WorkloadAdmittedReasonNoReservation,
+						Message:            "The workload has no reservation",
+						LastTransitionTime: metav1.NewTime(now),
+					}).
+					ResourceRequests(kueue.PodSetRequest{
+						Name: "main",
+						Resources: corev1.ResourceList{
+							corev1.ResourceCPU: resource.MustParse("5"),
+						},
+					}).
+					Obj(),
+				*utiltestingapi.MakeWorkload("v", "default").
+					Queue("a").
+					Annotation(constants.PartialPreemptionAnnotation, "true").
+					Priority(0).
+					PodSets(*utiltestingapi.MakePodSet("main", 5).
+						Request(corev1.ResourceCPU, "1").
+						PartialPreemptionMinRetainedCount(2).
+						Obj()).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("a").
+						PodSets(utiltestingapi.MakePodSetAssignment("main").
+							Assignment(corev1.ResourceCPU, "default", "5").
+							Count(5).
+							PartialPreemptionRetainedCount(2).
+							Obj()).
+						Obj(), now).
+					Condition(metav1.Condition{
+						Type:               kueue.WorkloadPartiallyPreempted,
+						Status:             metav1.ConditionTrue,
+						Reason:             kueue.InClusterQueueReason,
+						Message:            `Requested scale-down of PodSet "main" to 2 to accommodate workload default/in`,
+						LastTransitionTime: metav1.NewTime(now),
+					}).
+					Obj(),
+			},
+			wantAssignments: map[workload.Reference]kueue.Admission{
+				"default/v": *utiltestingapi.MakeAdmission("a").
+					PodSets(utiltestingapi.MakePodSetAssignment("main").
+						Assignment(corev1.ResourceCPU, "default", "5").
+						Count(5).
+						Obj()).
+					Obj(),
+			},
+			wantLeft: map[kueue.ClusterQueueReference][]workload.Reference{
+				"a": {"default/in"},
+			},
+		},
 	}
 
 	runScheduleTestCases(t, scheduleTestConfig{
