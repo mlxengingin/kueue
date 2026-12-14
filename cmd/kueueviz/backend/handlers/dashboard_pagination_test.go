@@ -361,3 +361,57 @@ func TestDashboardPreemptionsIncludeOtherPages(t *testing.T) {
 		t.Errorf("unexpected preemptions (-want,+got):\n%s", diff)
 	}
 }
+
+func TestDashboardPreemptionsSkipFinishedWorkloads(t *testing.T) {
+	active := makeDashboardWorkload("active", "ns", "uid-active", "job-active")
+	active.Status.Conditions = []metav1.Condition{{
+		Type:               kueue.WorkloadPreempted,
+		Status:             metav1.ConditionTrue,
+		Reason:             "InClusterQueue",
+		LastTransitionTime: metav1.Now(),
+	}}
+	finished := makeDashboardWorkload("finished", "ns", "uid-finished", "job-finished")
+	finished.Status.Conditions = []metav1.Condition{
+		{
+			Type:               kueue.WorkloadPreempted,
+			Status:             metav1.ConditionTrue,
+			Reason:             "InCohortFairSharing",
+			LastTransitionTime: metav1.Now(),
+		},
+		{Type: kueue.WorkloadFinished, Status: metav1.ConditionTrue},
+	}
+	handlers := &Handlers{client: &fakeDashboardClient{workloads: []kueue.Workload{finished, active}}}
+	want := []dashboardPreemption{{
+		UID:                active.UID,
+		Name:               active.Name,
+		Namespace:          active.Namespace,
+		Reason:             "InClusterQueue",
+		LastTransitionTime: active.Status.Conditions[0].LastTransitionTime,
+	}}
+
+	data, _, err := handlers.fetchWorkloadsDashboardData(t.Context(), "ns", middleware.Identity{}, &dashboardPagination{PageSize: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if diff := cmp.Diff(want, data.(map[string]any)["preemptions"]); diff != "" {
+		t.Errorf("unexpected preemptions (-want,+got):\n%s", diff)
+	}
+	if diff := cmp.Diff(1, data.(map[string]any)["finishedCount"]); diff != "" {
+		t.Errorf("unexpected finished count (-want,+got):\n%s", diff)
+	}
+
+	page, _, err := handlers.fetchWorkloadsDashboardData(t.Context(), "ns", middleware.Identity{}, &dashboardPagination{Page: 1, PageSize: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	items := dashboardWorkloadItems(t, page)
+	if len(items) != 1 || items[0].Name != finished.Name {
+		t.Fatalf("unexpected finished page: %+v", items)
+	}
+	if diff := cmp.Diff(map[string]any{"preempted": true, "reason": "InCohortFairSharing"}, items[0].Preemption); diff != "" {
+		t.Errorf("finished workload preemption (-want,+got):\n%s", diff)
+	}
+	if diff := cmp.Diff(want, page.(map[string]any)["preemptions"]); diff != "" {
+		t.Errorf("finished workload was notified (-want,+got):\n%s", diff)
+	}
+}

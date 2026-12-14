@@ -419,6 +419,95 @@ describe('Dashboard page', () => {
       expect(await screen.findByText('Workload victim-1 was preempted: InClusterQueue')).toBeInTheDocument();
       expect(await screen.findByText('Workload victim-2 was preempted: InClusterQueue')).toBeInTheDocument();
     });
+
+    it('does not toast when the only preemptions are already finished', () => {
+      const notification = vi.spyOn(toast, 'error');
+      const finished = dashWorkload('ns-a', 'old-victim', {
+        preemption: { preempted: true, reason: 'InCohortFairSharing' },
+        status: {
+          conditions: [
+            { type: 'Finished', status: 'True' },
+            { type: 'Evicted', reason: 'Preempted', status: 'True', message: 'Preempted to accommodate a workload' },
+          ],
+        },
+      });
+      const snapshot = () => {
+        const data = payload({ workloads: [finished] });
+        data.data.workloads.preemptions = [{
+          uid: finished.metadata.uid,
+          name: 'old-victim',
+          namespace: 'ns-a',
+          reason: 'InCohortFairSharing',
+          lastTransitionTime: '2026-12-07T00:00:00Z',
+        }];
+        return data;
+      };
+      const responses = { '/ws/namespaces': namespacesResponse, [DASHBOARD_URL]: snapshot() };
+      mockWebSocket(responses);
+      const { rerender } = renderWithRouter(<Dashboard />);
+
+      expect(screen.getByRole('link', { name: 'old-victim' }).closest('tr').querySelector('.preempted-column')).toHaveTextContent('Evicted');
+      expect(notification).not.toHaveBeenCalled();
+      responses[DASHBOARD_URL] = snapshot();
+      rerender(<MemoryRouter><Dashboard /></MemoryRouter>);
+      expect(notification).not.toHaveBeenCalled();
+    });
+
+    it('does not toast a finished preemption on first load and does not repeat an active one on refresh', () => {
+      const notification = vi.spyOn(toast, 'error');
+      const finished = dashWorkload('ns-a', 'old-victim', {
+        preemption: { preempted: true, reason: 'InCohortFairSharing' },
+        status: {
+          conditions: [
+            { type: 'Finished', status: 'True' },
+            { type: 'Evicted', reason: 'Preempted', status: 'True', message: 'Preempted to accommodate a workload' },
+          ],
+        },
+      });
+      const active = dashWorkload('ns-a', 'active-victim', {
+        preemption: { preempted: true, reason: 'InCohortFairSharing' },
+        status: { conditions: [{ type: 'Evicted', reason: 'Preempted', status: 'True', message: 'Preempted' }] },
+      });
+      const snapshot = () => {
+        const data = payload({ workloads: [finished, active] });
+        data.data.workloads.preemptions = [
+          {
+            uid: finished.metadata.uid,
+            name: 'old-victim',
+            namespace: 'ns-a',
+            reason: 'InCohortFairSharing',
+            lastTransitionTime: '2026-12-07T00:00:00Z',
+          },
+          {
+            uid: active.metadata.uid,
+            name: 'active-victim',
+            namespace: 'ns-a',
+            reason: 'InCohortFairSharing',
+            lastTransitionTime: '2026-12-14T00:00:00Z',
+          },
+        ];
+        return data;
+      };
+      const responses = { '/ws/namespaces': namespacesResponse, [DASHBOARD_URL]: snapshot() };
+      mockWebSocket(responses);
+      const { rerender } = renderWithRouter(<Dashboard />);
+
+      const finishedRow = screen.getByRole('link', { name: 'old-victim' }).closest('tr');
+      expect(finishedRow.querySelector('.preempted-column')).toHaveTextContent('Evicted');
+      expect(notification).toHaveBeenCalledTimes(1);
+      expect(notification).toHaveBeenCalledWith(
+        'Workload active-victim was preempted: InCohortFairSharing',
+        expect.any(Object),
+      );
+      expect(notification).not.toHaveBeenCalledWith(
+        'Workload old-victim was preempted: InCohortFairSharing',
+        expect.any(Object),
+      );
+
+      responses[DASHBOARD_URL] = snapshot();
+      rerender(<MemoryRouter><Dashboard /></MemoryRouter>);
+      expect(notification).toHaveBeenCalledTimes(1);
+    });
   });
 });
 
@@ -528,18 +617,30 @@ describe('Dashboard pagination', () => {
     expect(screen.getByRole('button', { name: 'Go to previous page' })).toBeDisabled();
   });
 
-  it('renders a legacy backend response with totals, alerts, and no pagination controls', () => {
+  it('renders a legacy backend response with totals and no pagination, without toasting a finished preemption', () => {
     const notification = vi.spyOn(toast, 'error');
-    const workload = dashWorkload('ns-a', 'victim', {
-      preemption: { preempted: true, reason: 'InClusterQueue' },
-      status: { conditions: [{ type: 'Finished', status: 'True' }] },
+    const finished = dashWorkload('ns-a', 'victim', {
+      preemption: { preempted: true, reason: 'InCohortFairSharing' },
+      status: {
+        conditions: [
+          { type: 'Finished', status: 'True' },
+          { type: 'Evicted', reason: 'Preempted', status: 'True', message: 'Preempted' },
+        ],
+      },
     });
-    renderDashboard({ data: { workloads: { items: [workload] } }, error: null });
+    const active = dashWorkload('ns-a', 'running', {
+      preemption: { preempted: true, reason: 'InClusterQueue' },
+      status: { conditions: [{ type: 'Evicted', reason: 'Preempted', status: 'True', message: 'Preempted' }] },
+    });
+    renderDashboard({ data: { workloads: { items: [finished, active] } }, error: null });
     expect(screen.getByRole('link', { name: 'victim' })).toBeInTheDocument();
-    expect(screen.getByText('Total Workloads').nextElementSibling).toHaveTextContent('1');
+    expect(screen.getByRole('link', { name: 'victim' }).closest('tr').querySelector('.preempted-column')).toHaveTextContent('Evicted');
+    expect(screen.getByText('Total Workloads').nextElementSibling).toHaveTextContent('2');
     expect(screen.getByText('Completed Workloads').nextElementSibling).toHaveTextContent('1');
     expect(screen.queryByRole('button', { name: 'Go to next page' })).not.toBeInTheDocument();
     expect(notification).toHaveBeenCalledTimes(1);
+    expect(notification).toHaveBeenCalledWith('Workload running was preempted: InClusterQueue', expect.any(Object));
+    expect(notification).not.toHaveBeenCalledWith('Workload victim was preempted: InCohortFairSharing', expect.any(Object));
   });
 
   it('sorts legacy workloads by namespace and name across live updates without mutating payloads', () => {

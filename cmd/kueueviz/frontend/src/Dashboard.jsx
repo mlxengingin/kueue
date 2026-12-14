@@ -26,7 +26,7 @@ import './App.css';
 import { AccessTime, CheckCircle } from '@mui/icons-material';
 import ErrorMessage, { errorToString } from './ErrorMessage';
 import UsageBar, { aggregateResourceForQueue, discoverResourceNames } from './UsageBar';
-import { podCount } from './utils/workloadStatus';
+import { hasTrueCondition, podCount } from './utils/workloadStatus';
 
 // Matches the preemptor workload UID in an eviction message, which Kueue
 // writes as "(UID: <workload-uid>, JobUID: <job-uid>)".
@@ -48,6 +48,42 @@ export const splitPreemptionMessage = (message, workloadsByUid) =>
 // workloadKey identifies a workload row. Names are only unique within a
 // namespace, and the dashboard can list workloads from all namespaces.
 export const workloadKey = (workload) => `${workload.metadata?.namespace}/${workload.metadata?.name}`;
+
+// finishedWorkloadIds collects identities of workloads whose job has already
+// ended. Preempted stays True on those objects, which is history for the table
+// rather than a preemption to announce.
+const finishedWorkloadIds = (items) => {
+  const ids = new Set();
+  items.forEach((workload) => {
+    if (!hasTrueCondition(workload, 'Finished')) return;
+    if (workload.metadata?.uid) ids.add(workload.metadata.uid);
+    ids.add(workloadKey(workload));
+  });
+  return ids;
+};
+
+// preemptionsToNotify selects preemptions that should raise a toast. A
+// pagination response lists them separately so an off-page preemption is still
+// announced. Older backends only set preemption on each visible workload.
+const preemptionsToNotify = (kueueData) => {
+  const items = kueueData?.workloads?.items || [];
+  const finishedIds = finishedWorkloadIds(items);
+  const feed = kueueData?.workloads?.preemptions;
+  if (feed) {
+    return feed.filter((preemption) =>
+      !finishedIds.has(preemption.uid) &&
+      !finishedIds.has(`${preemption.namespace}/${preemption.name}`)
+    );
+  }
+  return items
+    .filter((workload) => workload.preemption?.preempted && !hasTrueCondition(workload, 'Finished'))
+    .map((workload) => ({
+      uid: workload.metadata?.uid || workloadKey(workload),
+      name: workload.metadata?.name,
+      reason: workload.preemption.reason,
+      lastTransitionTime: workload.status?.conditions?.find((condition) => condition.type === 'Preempted')?.lastTransitionTime,
+    }));
+};
 
 // Only the subscription remounts when a page changes. The dashboard shell and
 // notifications keep their state while the next snapshot is loading.
@@ -116,13 +152,7 @@ const DashboardView = () => {
   }, [pagination, page, loading, snapshot]);
 
   useEffect(() => {
-    const preemptions = kueueData?.workloads?.preemptions ??
-      (kueueData?.workloads?.items || []).filter(workload => workload.preemption?.preempted).map(workload => ({
-        uid: workload.metadata?.uid || workloadKey(workload),
-        name: workload.metadata?.name,
-        reason: workload.preemption.reason,
-        lastTransitionTime: workload.status?.conditions?.find(condition => condition.type === 'Preempted')?.lastTransitionTime,
-      }));
+    const preemptions = preemptionsToNotify(kueueData);
     preemptions.forEach(preemption => {
       const transition = `${preemption.lastTransitionTime || ''}:${preemption.reason}`;
       if (notifiedPreemptions.current.get(preemption.uid) === transition) return;

@@ -39,7 +39,9 @@ import (
 )
 
 // dashboardPreemption keeps notifications independent of the visible page without
-// attaching off-page Workloads or pods to the response.
+// attaching off-page Workloads or pods to the response. Finished workloads are
+// left out: Preempted stays True after the job ends, and that history is not a
+// new preemption. The workload row still carries the preemption details.
 type dashboardPreemption struct {
 	UID                types.UID   `json:"uid"`
 	Name               string      `json:"name"`
@@ -169,14 +171,15 @@ func (h *Handlers) fetchWorkloadsDashboardData(ctx context.Context, namespace st
 	var pageInfo *dashboardPagination
 	if pagination != nil {
 		for i := range items {
-			if condition := apimeta.FindStatusCondition(items[i].Status.Conditions, kueue.WorkloadPreempted); condition != nil && condition.Status == metav1.ConditionTrue {
+			finished := apimeta.IsStatusConditionTrue(items[i].Status.Conditions, kueue.WorkloadFinished)
+			preempted := apimeta.FindStatusCondition(items[i].Status.Conditions, kueue.WorkloadPreempted)
+			if finished {
+				finishedCount++
+			} else if preempted != nil && preempted.Status == metav1.ConditionTrue {
 				preemptions = append(preemptions, dashboardPreemption{
 					UID: items[i].UID, Name: items[i].Name, Namespace: items[i].Namespace,
-					Reason: condition.Reason, LastTransitionTime: condition.LastTransitionTime,
+					Reason: preempted.Reason, LastTransitionTime: preempted.LastTransitionTime,
 				})
-			}
-			if apimeta.IsStatusConditionTrue(items[i].Status.Conditions, kueue.WorkloadFinished) {
-				finishedCount++
 			}
 		}
 		slices.SortFunc(items, func(a, b kueue.Workload) int {
