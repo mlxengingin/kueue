@@ -29,6 +29,7 @@ aliases:
     - ivnovakov
   configurable-preemptions-reviewers:
     - dkaluza
+    - Nilsachy
   tas-reviewers:
     - reruno
   appwrapper-integration-approvers:
@@ -39,6 +40,8 @@ aliases:
     - vladikkuzn
   job-integration-approvers:
     - mbobrovskyi
+  job-integration-reviewers:
+    - vladikkuzn
   jobset-integration-approvers:
     - mbobrovskyi
   kubeflow-integration-approvers:
@@ -46,6 +49,7 @@ aliases:
   leaderworkerset-integration-approvers:
     - mbobrovskyi
   leaderworkerset-integration-reviewers:
+    - henry3260
     - vladikkuzn
   mpijob-integration-approvers:
     - mbobrovskyi
@@ -58,6 +62,7 @@ aliases:
   statefulset-integration-approvers:
     - mbobrovskyi
   statefulset-integration-reviewers:
+    - henry3260
     - vladikkuzn
   trainjob-integration-approvers:
     - mbobrovskyi
@@ -90,6 +95,7 @@ aliases:
   agent-approvers:
     - amy
     - kannon92
+    - vladikkuzn
   agent-reviewers:
     - vladikkuzn
     - amy
@@ -98,6 +104,8 @@ aliases:
     - pbundyra
   hugo-approvers:
     - mbobrovskyi
+  site-reviewers:
+    - vladikkuzn
   visibility-approvers:
     - mbobrovskyi
   infra-approvers:
