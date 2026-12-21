@@ -50,3 +50,4 @@ __pycache__/
 
 # Used by GitHub workflows
 .automation
+rise-physical-gpu-admission-check/rise-physical-gpu-admission-check
