@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -46,6 +47,9 @@ type PodSetInfo struct {
 	// Required node affinity terms (OR of terms, AND of expressions). Empty means no restriction.
 	AffinityTerms [][]LabelRequirement
 	Tolerations   []Toleration
+	// HasUseGPUUUIDAnnotation is true when the PodSet template already sets nvidia.com/use-gpuuuid
+	// (podSetUpdates must never overwrite an existing key).
+	HasUseGPUUUIDAnnotation bool
 }
 
 // CheckState is this controller's admission check entry on a Workload.
@@ -54,6 +58,7 @@ type CheckState struct {
 	Message       string
 	PinnedNodes   map[string]string // podSet name -> pinned gpu-node value
 	HasNodeSelect map[string]bool
+	PinnedUUIDs   map[string]string // podSet name -> nvidia.com/use-gpuuuid written by this check
 }
 
 type WorkloadInfo struct {
@@ -93,6 +98,7 @@ type PodInfo struct {
 	GPUs         int
 	Created      time.Time
 	StartedAt    time.Time // when the pod became Running (zero if unknown)
+	UseGPUUUIDs  []string  // nvidia.com/use-gpuuuid annotation of the Pod, if any
 	FinishedAt   time.Time
 	Deleting     bool
 }
@@ -101,6 +107,7 @@ type PodInfo struct {
 type GPUSample struct {
 	Node   string
 	UUID   string
+	Index  string // GPU index on the node (DCGM "gpu" label), used only for ordering/messages
 	UsedMB float64
 	Time   time.Time
 }
@@ -113,7 +120,13 @@ type Config struct {
 	MaxMetricAge     time.Duration
 	ManagedQueues    map[string]bool // empty => all cluster queues
 	Now              time.Time
+	// InjectGPUUUID: for single-Pod GPU PodSets, also write annotation
+	// nvidia.com/use-gpuuuid=<physically free GPU UUIDs> into podSetUpdates (consumed by HAMi).
+	InjectGPUUUID bool
 }
+
+// UseGPUUUIDAnnotation is the HAMi annotation listing the GPU UUIDs a Pod may use.
+const UseGPUUUIDAnnotation = "nvidia.com/use-gpuuuid"
 
 // ---------- Output model ----------
 
@@ -127,6 +140,15 @@ type Decision struct {
 type PodSetUpdate struct {
 	Name         string            `json:"name"`
 	NodeSelector map[string]string `json:"nodeSelector,omitempty"`
+	Annotations  map[string]string `json:"annotations,omitempty"`
+}
+
+// gpuDev is one physical GPU of a node.
+type gpuDev struct {
+	uuid  string
+	index string
+	idx   int
+	free  bool // physically free according to Prometheus
 }
 
 type nodeState struct {
@@ -135,6 +157,7 @@ type nodeState struct {
 	total    int
 	physFree int
 	reserved int
+	devs     []gpuDev
 }
 
 func (n *nodeState) effective() int {
@@ -159,6 +182,30 @@ func Plan(cfg Config, workloads []WorkloadInfo, pods []PodInfo, nodes []NodeInfo
 	}
 
 	// 1) Reservations from GPU pods not yet visible in Prometheus.
+	uuidReserved := map[string]bool{}
+	uuidReservedNodes := map[string]map[string]bool{} // workload key -> nodes whose GPUs are UUID-reserved
+	uuidOwner := map[string]string{}                  // UUID -> node name
+	for _, n := range ns {
+		for _, d := range n.devs {
+			if d.uuid != "" {
+				uuidOwner[d.uuid] = n.info.Name
+			}
+		}
+	}
+	reserveUUIDs := func(w *WorkloadInfo, list []string) {
+		for _, u := range list {
+			if uuidReserved[u] {
+				continue
+			}
+			uuidReserved[u] = true
+			if node, ok := uuidOwner[u]; ok {
+				if uuidReservedNodes[w.Key()] == nil {
+					uuidReservedNodes[w.Key()] = map[string]bool{}
+				}
+				uuidReservedNodes[w.Key()][node] = true
+			}
+		}
+	}
 	podsByWorkload := map[string][]PodInfo{}
 	unpinnedPool := 0
 	for _, p := range pods {
@@ -170,10 +217,38 @@ func Plan(cfg Config, workloads []WorkloadInfo, pods []PodInfo, nodes []NodeInfo
 			continue
 		}
 		if p.NodeName == "" {
+			if p.WorkloadName != "" && len(p.UseGPUUUIDs) > 0 {
+				if wl := wlByKey[p.Namespace+"/"+p.WorkloadName]; wl != nil && wl.Check != nil {
+					reserveUUIDs(wl, p.UseGPUUUIDs)
+					continue
+				}
+			}
 			unpinnedPool += p.GPUs
 			continue
 		}
 		if podReserves(cfg, p) {
+			// A young scheduled Pod whose workload was released with specific UUIDs on this
+			// node: reserve exactly those UUIDs instead of a node-level count.
+			if p.WorkloadName != "" {
+				k := p.Namespace + "/" + p.WorkloadName
+				if uuidReservedNodes[k][p.NodeName] {
+					continue
+				}
+				if wl := wlByKey[k]; cfg.InjectGPUUUID && wl != nil && wl.Check != nil && wl.Check.State == "Ready" {
+					var lst []string
+					for _, v := range wl.Check.PinnedUUIDs {
+						for _, u := range splitUUIDs(v) {
+							if uuidOwner[u] == p.NodeName {
+								lst = append(lst, u)
+							}
+						}
+					}
+					if len(lst) > 0 {
+						reserveUUIDs(wl, lst)
+						continue
+					}
+				}
+			}
 			if n, ok := ns[p.NodeName]; ok {
 				n.reserved += p.GPUs
 			}
@@ -182,6 +257,8 @@ func Plan(cfg Config, workloads []WorkloadInfo, pods []PodInfo, nodes []NodeInfo
 
 	// 2) Reservations from workloads already released by this check whose pods are
 	//    not all scheduled yet (between Ready and Pod creation / binding).
+	//    When the release wrote nvidia.com/use-gpuuuid, the reservation is tracked per UUID
+	//    (uuidReserved) instead of as a node-level count, so it is not double counted.
 	for i := range workloads {
 		w := &workloads[i]
 		if w.Check == nil || w.Check.State != "Ready" || !w.Active || w.Finished {
@@ -203,6 +280,12 @@ func Plan(cfg Config, workloads []WorkloadInfo, pods []PodInfo, nodes []NodeInfo
 			missing := ps.Count - scheduled
 			if missing <= 0 {
 				continue
+			}
+			if cfg.InjectGPUUUID && ps.Count == 1 {
+				if v := w.Check.PinnedUUIDs[ps.Name]; v != "" {
+					reserveUUIDs(w, splitUUIDs(v))
+					continue
+				}
 			}
 			gpus := missing * ps.GPUsPerPod
 			if pin, ok := w.Check.PinnedNodes[ps.Name]; ok && pin != "" {
@@ -267,7 +350,7 @@ func Plan(cfg Config, workloads []WorkloadInfo, pods []PodInfo, nodes []NodeInfo
 			decisions = append(decisions, d)
 			continue
 		}
-		ok, msg, updates, reserves := evaluate(cfg, w, ns, unpinnedPool)
+		ok, msg, updates, reserves := evaluate(cfg, w, ns, unpinnedPool, uuidReserved)
 		d.Ready, d.Message, d.PodSetUpdates = ok, msg, updates
 		if ok {
 			for node, g := range reserves {
@@ -332,8 +415,60 @@ func buildNodes(cfg Config, nodes []NodeInfo, samples []GPUSample) map[string]*n
 			out[s.Node] = n
 		}
 		n.total++
-		if s.UsedMB < cfg.FreeFBMiB {
+		free := s.UsedMB < cfg.FreeFBMiB
+		if free {
 			n.physFree++
+		}
+		idx := -1
+		if s.Index != "" {
+			if v, err := strconv.Atoi(s.Index); err == nil {
+				idx = v
+			}
+		}
+		n.devs = append(n.devs, gpuDev{uuid: s.UUID, index: s.Index, idx: idx, free: free})
+	}
+	for _, n := range out {
+		sort.SliceStable(n.devs, func(i, j int) bool {
+			a, b := n.devs[i], n.devs[j]
+			if (a.idx < 0) != (b.idx < 0) {
+				return b.idx < 0
+			}
+			if a.idx != b.idx {
+				return a.idx < b.idx
+			}
+			return a.uuid < b.uuid
+		})
+	}
+	return out
+}
+
+// availableUUIDs returns the physically free GPUs of the node (sorted by GPU index)
+// that have a UUID and are not UUID-reserved.
+func (n *nodeState) availableUUIDs(reserved map[string]bool) []gpuDev {
+	var out []gpuDev
+	for _, d := range n.devs {
+		if d.free && d.uuid != "" && !reserved[d.uuid] {
+			out = append(out, d)
+		}
+	}
+	return out
+}
+
+func (n *nodeState) availableUUIDs2(reserved func(string) bool) []gpuDev {
+	var out []gpuDev
+	for _, d := range n.devs {
+		if d.free && d.uuid != "" && !reserved(d.uuid) {
+			out = append(out, d)
+		}
+	}
+	return out
+}
+
+func splitUUIDs(v string) []string {
+	var out []string
+	for _, u := range strings.Split(v, ",") {
+		if u = strings.TrimSpace(u); u != "" {
+			out = append(out, u)
 		}
 	}
 	return out
@@ -366,16 +501,42 @@ func sortedNodeNames(ns map[string]*nodeState) []string {
 	return keys
 }
 
-func evaluate(cfg Config, w *WorkloadInfo, ns map[string]*nodeState, unpinnedPool int) (bool, string, []PodSetUpdate, map[string]int) {
+func evaluate(cfg Config, w *WorkloadInfo, ns map[string]*nodeState, unpinnedPool int, uuidReserved map[string]bool) (bool, string, []PodSetUpdate, map[string]int) {
 	reserves := map[string]int{}
 	var updates []PodSetUpdate
 	var msgs []string
 	// local copy of reservations to roll back if the workload cannot be admitted
 	local := map[string]int{}
 	pool := unpinnedPool
+	// localUUIDs: UUIDs picked earlier while evaluating this workload (rolled back if not admitted).
+	localUUIDs := map[string]bool{}
+	isReservedUUID := func(u string) bool { return uuidReserved[u] || localUUIDs[u] }
+	// uuidHeld counts UUID-reserved GPUs of the node that Prometheus still reports as free.
+	uuidHeld := func(n *nodeState) int {
+		c := 0
+		for _, d := range n.devs {
+			if d.free && d.uuid != "" && isReservedUUID(d.uuid) {
+				c++
+			}
+		}
+		return c
+	}
 
 	eff := func(n *nodeState) int {
-		e := n.physFree - n.reserved - local[n.info.Name] - pool
+		e := n.physFree - n.reserved - local[n.info.Name] - pool - uuidHeld(n)
+		if e < 0 {
+			return 0
+		}
+		return e
+	}
+	// effUUID: how many specific free UUIDs can still be handed out on the node. The node-level
+	// conservative deduction (recently started K8s GPU Pods without UUID info, unpinned pool)
+	// is kept and subtracted as well.
+	effUUID := func(n *nodeState) int {
+		e := len(n.availableUUIDs2(isReservedUUID)) - n.reserved - local[n.info.Name] - pool
+		if c := eff(n); c < e {
+			e = c
+		}
 		if e < 0 {
 			return 0
 		}
@@ -388,9 +549,14 @@ func evaluate(cfg Config, w *WorkloadInfo, ns map[string]*nodeState, unpinnedPoo
 		}
 		cands := candidates(cfg, ps, ns)
 		if ps.Count == 1 {
+			inject := cfg.InjectGPUUUID && !ps.HasUseGPUUUIDAnnotation
+			fit := eff
+			if inject {
+				fit = effUUID
+			}
 			var best *nodeState
 			for _, n := range cands {
-				if eff(n) < ps.GPUsPerPod {
+				if fit(n) < ps.GPUsPerPod {
 					continue
 				}
 				if best == nil || better(n, best, local) {
@@ -399,15 +565,46 @@ func evaluate(cfg Config, w *WorkloadInfo, ns map[string]*nodeState, unpinnedPoo
 			}
 			if best == nil {
 				msgs = append(msgs, fmt.Sprintf("等待物理空闲 GPU：需 %d×%d 卡，当前各节点物理空闲 %s%s",
-					ps.Count, ps.GPUsPerPod, describeCandidates(cands, eff), poolNote(pool)))
+					ps.Count, ps.GPUsPerPod, describeCandidates(cands, fit), poolNote(pool)))
 				continue
 			}
-			local[best.info.Name] += ps.GPUsPerPod
-			if _, exists := ps.NodeSelector[cfg.NodeLabelKey]; !exists {
-				updates = append(updates, PodSetUpdate{Name: ps.Name, NodeSelector: map[string]string{cfg.NodeLabelKey: best.label}})
-				msgs = append(msgs, fmt.Sprintf("物理空闲 GPU 满足：%d×%d 卡，已绑定节点 %s", ps.Count, ps.GPUsPerPod, best.label))
+			upd := PodSetUpdate{Name: ps.Name}
+			_, hasSel := ps.NodeSelector[cfg.NodeLabelKey]
+			if !hasSel {
+				upd.NodeSelector = map[string]string{cfg.NodeLabelKey: best.label}
+			}
+			gpuNote := ""
+			if inject {
+				avail := best.availableUUIDs2(isReservedUUID)
+				if len(avail) < ps.GPUsPerPod {
+					msgs = append(msgs, fmt.Sprintf("等待物理空闲 GPU：需 %d×%d 卡，当前各节点物理空闲 %s%s",
+						ps.Count, ps.GPUsPerPod, describeCandidates(cands, fit), poolNote(pool)))
+					continue
+				}
+				sel := avail[:ps.GPUsPerPod]
+				uuids := make([]string, 0, len(sel))
+				idxs := make([]string, 0, len(sel))
+				for _, d := range sel {
+					uuids = append(uuids, d.uuid)
+					localUUIDs[d.uuid] = true
+					if d.index != "" {
+						idxs = append(idxs, d.index)
+					} else {
+						idxs = append(idxs, d.uuid)
+					}
+				}
+				upd.Annotations = map[string]string{UseGPUUUIDAnnotation: strings.Join(uuids, ",")}
+				gpuNote = fmt.Sprintf("，GPU 序号 %s", strings.Join(idxs, ","))
 			} else {
-				msgs = append(msgs, fmt.Sprintf("物理空闲 GPU 满足：%d×%d 卡，指定节点 %s 空闲", ps.Count, ps.GPUsPerPod, best.label))
+				local[best.info.Name] += ps.GPUsPerPod
+			}
+			if upd.NodeSelector != nil || upd.Annotations != nil {
+				updates = append(updates, upd)
+			}
+			if !hasSel {
+				msgs = append(msgs, fmt.Sprintf("物理空闲 GPU 满足：%d×%d 卡，已绑定节点 %s%s", ps.Count, ps.GPUsPerPod, best.label, gpuNote))
+			} else {
+				msgs = append(msgs, fmt.Sprintf("物理空闲 GPU 满足：%d×%d 卡，指定节点 %s 空闲%s", ps.Count, ps.GPUsPerPod, best.label, gpuNote))
 			}
 			continue
 		}
@@ -439,6 +636,9 @@ func evaluate(cfg Config, w *WorkloadInfo, ns map[string]*nodeState, unpinnedPoo
 	}
 	for k, v := range local {
 		reserves[k] = v
+	}
+	for u := range localUUIDs {
+		uuidReserved[u] = true
 	}
 	return true, strings.Join(msgs, "；"), updates, reserves
 }

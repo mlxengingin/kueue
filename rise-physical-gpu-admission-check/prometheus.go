@@ -78,11 +78,10 @@ func (p *PromClient) QueryGPUMemory(ctx context.Context) ([]GPUSample, error) {
 		if err != nil {
 			continue
 		}
+		// Only a real device UUID may be handed to HAMi; the "gpu" label is the index and is
+		// kept separately for ordering and messages.
 		uuid := r.Metric["UUID"]
-		if uuid == "" {
-			uuid = r.Metric["gpu"]
-		}
-		out = append(out, GPUSample{Node: node, UUID: uuid, UsedMB: v, Time: time.Unix(int64(ts), 0)})
+		out = append(out, GPUSample{Node: node, UUID: uuid, Index: r.Metric["gpu"], UsedMB: v, Time: time.Unix(int64(ts), 0)})
 	}
 	return out, nil
 }

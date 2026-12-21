@@ -34,6 +34,7 @@ func main() {
 		listen      = flag.String("listen", ":8080", "Health probe listen address")
 		kubeconfig  = flag.String("kubeconfig", "", "Path to kubeconfig (out-of-cluster)")
 		promTimeout = flag.Duration("prometheus-timeout", 8*time.Second, "Prometheus HTTP timeout")
+		injectUUID  = flag.Bool("inject-gpu-uuid-annotation", true, "For single-Pod GPU PodSets, write annotation nvidia.com/use-gpuuuid with the physically free GPU UUIDs (for HAMi) into podSetUpdates")
 	)
 	flag.Parse()
 
@@ -44,6 +45,7 @@ func main() {
 		ReservationGrace: *grace,
 		MaxMetricAge:     *maxAge,
 		ManagedQueues:    map[string]bool{},
+		InjectGPUUUID:    *injectUUID,
 	}
 	for _, q := range strings.Split(*queues, ",") {
 		if q = strings.TrimSpace(q); q != "" {
@@ -96,7 +98,7 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	log.Printf("starting kueue-gpu-admission-check check=%s namespace=%q prometheus=%s freeFB=%.2fMiB interval=%s", *checkName, *namespace, *promURL, *freeFB, *interval)
+	log.Printf("starting kueue-gpu-admission-check check=%s namespace=%q prometheus=%s freeFB=%.2fMiB interval=%s injectGPUUUID=%v", *checkName, *namespace, *promURL, *freeFB, *interval, *injectUUID)
 
 	run := func() {
 		rctx, cancel := context.WithTimeout(ctx, 60*time.Second)

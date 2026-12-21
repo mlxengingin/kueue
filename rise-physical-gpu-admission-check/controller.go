@@ -131,6 +131,11 @@ func parseWorkload(u *unstructured.Unstructured, checkName, labelKey string) Wor
 		if c, found, _ := unstructured.NestedInt64(ps, "count"); found {
 			info.Count = int(c)
 		}
+		if annos, _, _ := unstructured.NestedStringMap(ps, "template", "metadata", "annotations"); annos != nil {
+			if _, ok := annos[UseGPUUUIDAnnotation]; ok {
+				info.HasUseGPUUUIDAnnotation = true
+			}
+		}
 		specMap, _, _ := unstructured.NestedMap(ps, "template", "spec")
 		if specMap != nil {
 			var spec corev1.PodSpec
@@ -164,7 +169,7 @@ func parseWorkload(u *unstructured.Unstructured, checkName, labelKey string) Wor
 		if name, _ := m["name"].(string); name != checkName {
 			continue
 		}
-		cs := &CheckState{PinnedNodes: map[string]string{}, HasNodeSelect: map[string]bool{}}
+		cs := &CheckState{PinnedNodes: map[string]string{}, HasNodeSelect: map[string]bool{}, PinnedUUIDs: map[string]string{}}
 		cs.State, _ = m["state"].(string)
 		cs.Message, _ = m["message"].(string)
 		if ups, ok := m["podSetUpdates"].([]interface{}); ok {
@@ -177,6 +182,11 @@ func parseWorkload(u *unstructured.Unstructured, checkName, labelKey string) Wor
 				if sel, ok := um["nodeSelector"].(map[string]interface{}); ok {
 					if v, ok := sel[labelKey].(string); ok {
 						cs.PinnedNodes[psName] = v
+					}
+				}
+				if ann, ok := um["annotations"].(map[string]interface{}); ok {
+					if v, ok := ann[UseGPUUUIDAnnotation].(string); ok && v != "" {
+						cs.PinnedUUIDs[psName] = v
 					}
 				}
 			}
@@ -201,6 +211,7 @@ func parsePod(p *corev1.Pod) PodInfo {
 	if pi.WorkloadName == "" {
 		pi.WorkloadName = p.Annotations[workloadLabel]
 	}
+	pi.UseGPUUUIDs = splitUUIDs(p.Annotations[UseGPUUUIDAnnotation])
 	if p.Status.StartTime != nil {
 		pi.StartedAt = p.Status.StartTime.Time
 	}
