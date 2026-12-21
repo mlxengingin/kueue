@@ -1,0 +1,47 @@
+# Kueue WorkloadPriorityClass for rise-training jobs (admission order only).
+# ClusterQueue rise-training keeps preemption.withinClusterQueue=Never — these
+# classes enable queue jumping among pending workloads, not killing running ones.
+# Already present on the Hong Kong cluster; kept here for completeness.
+# The physical-GPU controller orders pending Workloads by spec.priority
+# (P0=5000 ... P5=100), then by creation time.
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: WorkloadPriorityClass
+metadata:
+  name: rise-training-priority-p0
+value: 5000
+description: Training job priority P0 (highest)
+---
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: WorkloadPriorityClass
+metadata:
+  name: rise-training-priority-p1
+value: 4000
+description: Training job priority P1
+---
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: WorkloadPriorityClass
+metadata:
+  name: rise-training-priority-p2
+value: 3000
+description: Training job priority P2
+---
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: WorkloadPriorityClass
+metadata:
+  name: rise-training-priority-p3
+value: 2000
+description: Training job priority P3
+---
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: WorkloadPriorityClass
+metadata:
+  name: rise-training-priority-p4
+value: 1000
+description: Training job priority P4
+---
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: WorkloadPriorityClass
+metadata:
+  name: rise-training-priority-p5
+value: 100
+description: Training job priority P5 (default, lowest)

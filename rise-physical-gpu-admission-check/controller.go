@@ -1,0 +1,372 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"log"
+	"strconv"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/dynamic"
+	"k8s.io/client-go/kubernetes"
+)
+
+const workloadLabel = "kueue.x-k8s.io/workload"
+
+var workloadGVR = schema.GroupVersionResource{Group: "kueue.x-k8s.io", Version: "v1beta2", Resource: "workloads"}
+
+type Controller struct {
+	cfg       Config
+	namespace string
+	dyn       dynamic.Interface
+	kube      kubernetes.Interface
+	prom      *PromClient
+}
+
+type roundStats struct {
+	pending int
+	ready   int
+	promOK  bool
+	promErr error
+	listErr error
+}
+
+func conditionTrue(obj map[string]interface{}, condType string) bool {
+	conds, _, _ := unstructured.NestedSlice(obj, "status", "conditions")
+	for _, c := range conds {
+		m, ok := c.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		if m["type"] == condType {
+			return m["status"] == "True"
+		}
+	}
+	return false
+}
+
+func gpuOf(rl corev1.ResourceList) int {
+	if q, ok := rl[corev1.ResourceName("nvidia.com/gpu")]; ok {
+		return int(q.Value())
+	}
+	return 0
+}
+
+func podSpecGPUs(spec *corev1.PodSpec) int {
+	total := 0
+	for _, c := range spec.Containers {
+		g := gpuOf(c.Resources.Limits)
+		if g == 0 {
+			g = gpuOf(c.Resources.Requests)
+		}
+		total += g
+	}
+	initMax := 0
+	for _, c := range spec.InitContainers {
+		g := gpuOf(c.Resources.Limits)
+		if g == 0 {
+			g = gpuOf(c.Resources.Requests)
+		}
+		if g > initMax {
+			initMax = g
+		}
+	}
+	if initMax > total {
+		return initMax
+	}
+	return total
+}
+
+func convertRequirements(reqs []corev1.NodeSelectorRequirement) []LabelRequirement {
+	out := make([]LabelRequirement, 0, len(reqs))
+	for _, r := range reqs {
+		out = append(out, LabelRequirement{Key: r.Key, Operator: string(r.Operator), Values: r.Values})
+	}
+	return out
+}
+
+func parseWorkload(u *unstructured.Unstructured, checkName, labelKey string) WorkloadInfo {
+	w := WorkloadInfo{
+		Namespace: u.GetNamespace(),
+		Name:      u.GetName(),
+		UID:       string(u.GetUID()),
+		Created:   u.GetCreationTimestamp().Time,
+	}
+	obj := u.Object
+	if active, found, _ := unstructured.NestedBool(obj, "spec", "active"); found {
+		w.Active = active
+	} else {
+		w.Active = true
+	}
+	if p, found, _ := unstructured.NestedInt64(obj, "spec", "priority"); found {
+		w.Priority = int32(p)
+	}
+	w.Finished = conditionTrue(obj, "Finished")
+	w.QuotaReserved = conditionTrue(obj, "QuotaReserved")
+	w.Admitted = conditionTrue(obj, "Admitted")
+	w.ClusterQueue, _, _ = unstructured.NestedString(obj, "status", "admission", "clusterQueue")
+	if w.ClusterQueue == "" {
+		w.ClusterQueue, _, _ = unstructured.NestedString(obj, "spec", "queueName")
+	}
+	_, hasAdm, _ := unstructured.NestedMap(obj, "status", "admission")
+	w.AdmissionReserved = hasAdm
+
+	podSets, _, _ := unstructured.NestedSlice(obj, "spec", "podSets")
+	for _, raw := range podSets {
+		ps, ok := raw.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		info := PodSetInfo{Count: 1}
+		info.Name, _, _ = unstructured.NestedString(ps, "name")
+		if c, found, _ := unstructured.NestedInt64(ps, "count"); found {
+			info.Count = int(c)
+		}
+		specMap, _, _ := unstructured.NestedMap(ps, "template", "spec")
+		if specMap != nil {
+			var spec corev1.PodSpec
+			if b, err := json.Marshal(specMap); err == nil {
+				_ = json.Unmarshal(b, &spec)
+			}
+			info.GPUsPerPod = podSpecGPUs(&spec)
+			info.NodeSelector = spec.NodeSelector
+			if spec.Affinity != nil && spec.Affinity.NodeAffinity != nil && spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution != nil {
+				for _, t := range spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms {
+					reqs := convertRequirements(t.MatchExpressions)
+					for _, f := range t.MatchFields {
+						reqs = append(reqs, LabelRequirement{Key: f.Key, Operator: string(f.Operator), Values: f.Values})
+					}
+					info.AffinityTerms = append(info.AffinityTerms, reqs)
+				}
+			}
+			for _, t := range spec.Tolerations {
+				info.Tolerations = append(info.Tolerations, Toleration{Key: t.Key, Operator: string(t.Operator), Value: t.Value, Effect: string(t.Effect)})
+			}
+		}
+		w.PodSets = append(w.PodSets, info)
+	}
+
+	checks, _, _ := unstructured.NestedSlice(obj, "status", "admissionChecks")
+	for _, raw := range checks {
+		m, ok := raw.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		if name, _ := m["name"].(string); name != checkName {
+			continue
+		}
+		cs := &CheckState{PinnedNodes: map[string]string{}, HasNodeSelect: map[string]bool{}}
+		cs.State, _ = m["state"].(string)
+		cs.Message, _ = m["message"].(string)
+		if ups, ok := m["podSetUpdates"].([]interface{}); ok {
+			for _, ur := range ups {
+				um, ok := ur.(map[string]interface{})
+				if !ok {
+					continue
+				}
+				psName, _ := um["name"].(string)
+				if sel, ok := um["nodeSelector"].(map[string]interface{}); ok {
+					if v, ok := sel[labelKey].(string); ok {
+						cs.PinnedNodes[psName] = v
+					}
+				}
+			}
+		}
+		w.Check = cs
+	}
+	return w
+}
+
+func parsePod(p *corev1.Pod) PodInfo {
+	pi := PodInfo{
+		Namespace:    p.Namespace,
+		Name:         p.Name,
+		UID:          string(p.UID),
+		WorkloadName: p.Labels[workloadLabel],
+		NodeName:     p.Spec.NodeName,
+		Phase:        string(p.Status.Phase),
+		GPUs:         podSpecGPUs(&p.Spec),
+		Created:      p.CreationTimestamp.Time,
+		Deleting:     p.DeletionTimestamp != nil,
+	}
+	if pi.WorkloadName == "" {
+		pi.WorkloadName = p.Annotations[workloadLabel]
+	}
+	if p.Status.StartTime != nil {
+		pi.StartedAt = p.Status.StartTime.Time
+	}
+	for _, cs := range p.Status.ContainerStatuses {
+		if cs.State.Terminated != nil && cs.State.Terminated.FinishedAt.After(pi.FinishedAt) {
+			pi.FinishedAt = cs.State.Terminated.FinishedAt.Time
+		}
+	}
+	return pi
+}
+
+func parseNode(n *corev1.Node) NodeInfo {
+	ni := NodeInfo{Name: n.Name, Labels: n.Labels, Unschedulable: n.Spec.Unschedulable}
+	if ni.Labels == nil {
+		ni.Labels = map[string]string{}
+	}
+	for _, c := range n.Status.Conditions {
+		if c.Type == corev1.NodeReady {
+			ni.Ready = c.Status == corev1.ConditionTrue
+		}
+	}
+	for _, t := range n.Spec.Taints {
+		ni.Taints = append(ni.Taints, Taint{Key: t.Key, Value: t.Value, Effect: string(t.Effect)})
+	}
+	return ni
+}
+
+func (c *Controller) listWorkloads(ctx context.Context) ([]WorkloadInfo, map[string]*unstructured.Unstructured, error) {
+	var list *unstructured.UnstructuredList
+	var err error
+	if c.namespace != "" {
+		list, err = c.dyn.Resource(workloadGVR).Namespace(c.namespace).List(ctx, metav1.ListOptions{})
+	} else {
+		list, err = c.dyn.Resource(workloadGVR).List(ctx, metav1.ListOptions{})
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	out := make([]WorkloadInfo, 0, len(list.Items))
+	raw := map[string]*unstructured.Unstructured{}
+	for i := range list.Items {
+		u := &list.Items[i]
+		w := parseWorkload(u, c.cfg.CheckName, c.cfg.NodeLabelKey)
+		out = append(out, w)
+		raw[w.Key()] = u
+	}
+	return out, raw, nil
+}
+
+// patchCheck updates this controller's admission check entry via JSON patch on the status subresource.
+func (c *Controller) patchCheck(ctx context.Context, u *unstructured.Unstructured, d Decision) error {
+	checks, _, _ := unstructured.NestedSlice(u.Object, "status", "admissionChecks")
+	idx := -1
+	var cur map[string]interface{}
+	for i, raw := range checks {
+		m, ok := raw.(map[string]interface{})
+		if ok && m["name"] == c.cfg.CheckName {
+			idx, cur = i, m
+			break
+		}
+	}
+	if idx < 0 {
+		return nil
+	}
+	state := "Pending"
+	if d.Ready {
+		state = "Ready"
+	}
+	curState, _ := cur["state"].(string)
+	curMsg, _ := cur["message"].(string)
+	if curState == state && curMsg == d.Message {
+		return nil
+	}
+	entry := map[string]interface{}{
+		"name":    c.cfg.CheckName,
+		"state":   state,
+		"message": d.Message,
+	}
+	ltt, _ := cur["lastTransitionTime"].(string)
+	if curState != state || ltt == "" {
+		ltt = time.Now().UTC().Format(time.RFC3339)
+	}
+	entry["lastTransitionTime"] = ltt
+	if d.Ready && len(d.PodSetUpdates) > 0 {
+		entry["podSetUpdates"] = d.PodSetUpdates
+	} else if d.Ready {
+		// keep existing updates if any
+		if ups, ok := cur["podSetUpdates"]; ok {
+			entry["podSetUpdates"] = ups
+		}
+	}
+	if rc, ok := cur["retryCount"]; ok {
+		entry["retryCount"] = rc
+	}
+	patch := []map[string]interface{}{
+		{"op": "test", "path": "/status/admissionChecks/" + strconv.Itoa(idx) + "/name", "value": c.cfg.CheckName},
+		{"op": "replace", "path": "/status/admissionChecks/" + strconv.Itoa(idx), "value": entry},
+	}
+	b, err := json.Marshal(patch)
+	if err != nil {
+		return err
+	}
+	_, err = c.dyn.Resource(workloadGVR).Namespace(u.GetNamespace()).Patch(ctx, u.GetName(), types.JSONPatchType, b, metav1.PatchOptions{}, "status")
+	if apierrors.IsConflict(err) || apierrors.IsInvalid(err) {
+		return fmt.Errorf("patch conflict/invalid (will retry next round): %w", err)
+	}
+	return err
+}
+
+func (c *Controller) RunOnce(ctx context.Context) roundStats {
+	st := roundStats{}
+	cfg := c.cfg
+	cfg.Now = time.Now()
+
+	workloads, raw, err := c.listWorkloads(ctx)
+	if err != nil {
+		st.listErr = err
+		log.Printf("list workloads failed: %v", err)
+		return st
+	}
+	podList, err := c.kube.CoreV1().Pods("").List(ctx, metav1.ListOptions{})
+	if err != nil {
+		st.listErr = err
+		log.Printf("list pods failed: %v", err)
+		return st
+	}
+	nodeList, err := c.kube.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
+	if err != nil {
+		st.listErr = err
+		log.Printf("list nodes failed: %v", err)
+		return st
+	}
+	samples, promErr := c.prom.QueryGPUMemory(ctx)
+	st.promErr = promErr
+	st.promOK = promErr == nil
+	if promErr != nil {
+		log.Printf("prometheus query failed (fail-closed): %v", promErr)
+	}
+	pods := make([]PodInfo, 0, len(podList.Items))
+	for i := range podList.Items {
+		pods = append(pods, parsePod(&podList.Items[i]))
+	}
+	nodes := make([]NodeInfo, 0, len(nodeList.Items))
+	for i := range nodeList.Items {
+		nodes = append(nodes, parseNode(&nodeList.Items[i]))
+	}
+	decisions := Plan(cfg, workloads, pods, nodes, samples, promErr)
+	st.pending = len(decisions)
+	for _, d := range decisions {
+		if d.Ready {
+			st.ready++
+		}
+		u := raw[d.Workload.Key()]
+		if u == nil {
+			continue
+		}
+		prev := d.Workload.Check
+		if err := c.patchCheck(ctx, u, d); err != nil {
+			log.Printf("workload %s: update admission check failed: %v", d.Workload.Key(), err)
+			continue
+		}
+		if prev == nil || prev.Message != d.Message || (prev.State == "Ready") != d.Ready {
+			state := "Pending"
+			if d.Ready {
+				state = "Ready"
+			}
+			log.Printf("workload %s priority=%d gpus=%d -> %s: %s", d.Workload.Key(), d.Workload.Priority, d.Workload.TotalGPUs(), state, d.Message)
+		}
+	}
+	return st
+}
