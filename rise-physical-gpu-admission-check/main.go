@@ -21,6 +21,7 @@ import (
 func main() {
 	var (
 		checkName   = flag.String("check-name", "rise-physical-gpu-check", "AdmissionCheck name handled by this controller")
+		ctrlName    = flag.String("controller-name", defaultControllerName, "Expected spec.controllerName of the AdmissionCheck (empty = do not verify)")
 		namespace   = flag.String("namespace", "", "Only watch Workloads in this namespace (empty = all namespaces)")
 		promURL     = flag.String("prometheus-url", "http://rancher-monitoring-prometheus.cattle-monitoring-system.svc.cluster.local:9090", "Prometheus base URL")
 		promQuery   = flag.String("prometheus-query", "DCGM_FI_DEV_FB_USED", "PromQL returning per-GPU framebuffer used (MiB) with a 'node' label")
@@ -73,7 +74,7 @@ func main() {
 		log.Fatalf("kube client: %v", err)
 	}
 
-	c := &Controller{cfg: cfg, namespace: *namespace, dyn: dyn, kube: kube, prom: NewPromClient(*promURL, *promQuery, *promTimeout)}
+	c := &Controller{cfg: cfg, controllerName: *ctrlName, namespace: *namespace, dyn: dyn, kube: kube, prom: NewPromClient(*promURL, *promQuery, *promTimeout)}
 
 	var lastOK atomic.Int64
 	mux := http.NewServeMux()

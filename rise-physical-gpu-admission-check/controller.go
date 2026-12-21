@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"strconv"
+	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -23,11 +24,12 @@ const workloadLabel = "kueue.x-k8s.io/workload"
 var workloadGVR = schema.GroupVersionResource{Group: "kueue.x-k8s.io", Version: "v1beta2", Resource: "workloads"}
 
 type Controller struct {
-	cfg       Config
-	namespace string
-	dyn       dynamic.Interface
-	kube      kubernetes.Interface
-	prom      *PromClient
+	cfg            Config
+	controllerName string
+	namespace      string
+	dyn            dynamic.Interface
+	kube           kubernetes.Interface
+	prom           *PromClient
 }
 
 type roundStats struct {
@@ -313,6 +315,11 @@ func (c *Controller) RunOnce(ctx context.Context) roundStats {
 	cfg := c.cfg
 	cfg.Now = time.Now()
 
+	// Keep the AdmissionCheck Active even if Prometheus is temporarily unavailable.
+	if err := c.ensureAdmissionCheckActive(ctx); err != nil {
+		log.Printf("ensure admissionCheck %s Active failed: %v", c.cfg.CheckName, err)
+	}
+
 	workloads, raw, err := c.listWorkloads(ctx)
 	if err != nil {
 		st.listErr = err
@@ -345,6 +352,9 @@ func (c *Controller) RunOnce(ctx context.Context) roundStats {
 	for i := range nodeList.Items {
 		nodes = append(nodes, parseNode(&nodeList.Items[i]))
 	}
+	if promErr == nil {
+		log.Printf("prometheus ok: %s", summarizeFreeGPUs(cfg, nodes, samples))
+	}
 	decisions := Plan(cfg, workloads, pods, nodes, samples, promErr)
 	st.pending = len(decisions)
 	for _, d := range decisions {
@@ -369,4 +379,15 @@ func (c *Controller) RunOnce(ctx context.Context) roundStats {
 		}
 	}
 	return st
+}
+
+// summarizeFreeGPUs renders per-node physically free GPU counts for logs.
+func summarizeFreeGPUs(cfg Config, nodes []NodeInfo, samples []GPUSample) string {
+	ns := buildNodes(cfg, nodes, samples)
+	parts := make([]string, 0, len(ns))
+	for _, k := range sortedNodeNames(ns) {
+		n := ns[k]
+		parts = append(parts, fmt.Sprintf("%s=%d/%d", n.label, n.physFree, n.total))
+	}
+	return fmt.Sprintf("%d GPU samples, physically free GPUs (free/total): %s", len(samples), strings.Join(parts, ", "))
 }

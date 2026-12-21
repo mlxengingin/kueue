@@ -116,3 +116,10 @@ kubectl patch clusterqueue rise-training --type=merge -p '{"spec":{"admissionChe
 - 线下进程可能在任务放行之后、训练进程分配显存之前抢占同一节点；控制器用预留窗口缩小但不能完全消除这一竞态。
 - 已被本检查置为 `Ready` 的 Workload 之后即使物理卡被抢占，也不会被控制器改回 `Pending`。
 - 当前没有在真实集群上部署验证（部署需要集群管理员权限），仅通过单元测试和清单 dry-run 校验。
+
+## v0.1.1 变更
+
+- 控制器在启动和每轮轮询开始时，把 AdmissionCheck rise-physical-gpu-check 的 status.conditions 中 Active 置为 True（reason: Active，observedGeneration 等于 metadata.generation）。Prometheus 瞬时失败不会改变该状态，避免 ClusterQueue 因 AdmissionCheckInactive 而无法准入。
+- ClusterRole kueue-gpu-admission-check 增加 admissionchecks/status 的 get/patch/update。
+- 控制器固定调度到 kb3-a2-nv-dgx36：v0.1.0 被调度到 kb3-a2-nv-dgx38 后，每轮查询 Prometheus 都超时（含向 10.96.0.10:53 的 DNS 解析超时）；同一时间 kueue-system 中位于 dgx36 的 kueue-kueueviz-gateway 以及 rise-training 中位于 dgx36 的 redis 都能正常查询 Prometheus，因此不是 kueue-system 命名空间级别的网络隔离，不迁移命名空间。
+- 每轮 Prometheus 查询成功时输出各节点物理空闲卡数（free/total）。

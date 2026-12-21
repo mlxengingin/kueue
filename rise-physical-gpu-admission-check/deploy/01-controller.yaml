@@ -35,6 +35,9 @@ rules:
   - apiGroups: ["kueue.x-k8s.io"]
     resources: ["admissionchecks"]
     verbs: ["get", "list", "watch"]
+  - apiGroups: ["kueue.x-k8s.io"]
+    resources: ["admissionchecks/status"]
+    verbs: ["get", "patch", "update"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
@@ -73,6 +76,10 @@ spec:
         app.kubernetes.io/name: kueue-gpu-admission-check
     spec:
       serviceAccountName: kueue-gpu-admission-check
+      # Prometheus/DNS timeouts were observed when the controller ran on kb3-a2-nv-dgx38;
+      # kueue-system Pods on dgx36 reach Prometheus normally. Pin the controller to dgx36.
+      nodeSelector:
+        kubernetes.io/hostname: kb3-a2-nv-dgx36
       imagePullSecrets:
         - name: tcr-registry
       securityContext:
@@ -83,7 +90,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: controller
-          image: tcr-main-hongkong.tencentcloudcr.com/rise-training/kueue-gpu-admission-check:v0.1.0
+          image: tcr-main-hongkong.tencentcloudcr.com/rise-training/kueue-gpu-admission-check:v0.1.1
           imagePullPolicy: IfNotPresent
           args:
             - --check-name=rise-physical-gpu-check
