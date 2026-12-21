@@ -143,6 +143,8 @@ verify-checks: \
 	verify-generation-order \
 	verify-ci-tools \
 	verify-retry-test \
+	verify-commit-subjects \
+	verify-commit-subjects-test \
 	verify-kustomization-set-image-test \
 	verify-kind-k8s-main-image-build \
 	verify-generate-code \
@@ -155,6 +157,7 @@ verify-checks: \
 	verify-helm-unit-test \
 	verify-npm-depcheck \
 	verify-npm-lint \
+	verify-npm-format-check \
 	verify-kustomize-build \
 	verify-rbac-role-coverage \
 	verify-kustomization-resources \
@@ -189,7 +192,7 @@ _ls_repo_files = $(1)=$$(git -c core.quotePath=false ls-files --cached --others 
 	$(1)=$$(printf '%s\n' "$$$(1)" | while IFS= read -r f; do if [ -e "$$f" ]; then printf '%s\n' "$$f"; fi; done); \
 	if [ -z "$$$(1)" ]; then echo "No files match: $(2)" >&2; exit 1; fi
 
-# Lint each module in parallel; drop generated packages (client-go/, internal/mocks/)
+# Lint each module in parallel; drop generated packages (client-go/, internal/mocks/) and vendored npm packages (node_modules/)
 # from the target list — golangci-lint's path/generated exclusions only filter reported
 # issues, not the analysis work, so they must be excluded before the linter runs.
 # Label module totals and command timings so parallel workers remain distinguishable.
@@ -206,7 +209,7 @@ define _ci_lint_recipe
 			exec "$(PROJECT_DIR)/hack/make-timed-shell.sh" -c "$$1" sh "$$2"' sh ' \
 		cd "$$1" || exit 1; \
 		dirs=$$($(GO_CMD) list -f "{{.Dir}}" ./... \
-			| grep -vE "/(client-go|internal/mocks)(/|$$)" \
+			| grep -vE "/(client-go|internal/mocks|node_modules)(/|$$)" \
 			| sed "s|^$$(pwd)/|./|"); \
 		[ -n "$$dirs" ] || exit 0; \
 		$(GOLANGCI_LINT) run -v $(GOLANGCI_LINT_FIX) \
@@ -294,6 +297,11 @@ endef
 define _npm_lint_recipe
 $(PROJECT_DIR)/hack/testing/npm/verify.sh lint $(PROJECT_DIR)/cmd/kueueviz/frontend
 $(PROJECT_DIR)/hack/testing/npm/verify.sh lint $(PROJECT_DIR)/test/e2e/kueueviz
+endef
+
+define _npm_format_check_recipe
+$(PROJECT_DIR)/hack/testing/npm/verify.sh format:check $(PROJECT_DIR)/cmd/kueueviz/frontend
+$(PROJECT_DIR)/hack/testing/npm/verify.sh format:check $(PROJECT_DIR)/test/e2e/kueueviz
 endef
 
 define _kustomize_build_verify_recipe
@@ -399,6 +407,14 @@ verify-make-failure-summary: ## Validate the verify failure summary.
 verify-retry-test: ## Validate retry.sh defaults and overrides without network or waiting.
 	bash $(PROJECT_DIR)/hack/testing/retry_test.sh
 
+.PHONY: verify-commit-subjects
+verify-commit-subjects: ## Fail when a commit of the pull request under test has "(#<number>)" in its subject.
+	bash $(PROJECT_DIR)/hack/testing/verify-commit-subjects.sh
+
+.PHONY: verify-commit-subjects-test
+verify-commit-subjects-test: ## Validate verify-commit-subjects.sh without network.
+	bash $(PROJECT_DIR)/hack/testing/verify-commit-subjects_test.sh
+
 .PHONY: verify-kustomization-set-image-test
 verify-kustomization-set-image-test: verify-tree-prereqs yq ## kustomization-set-image.sh tests after generation
 	$(_kustomization_set_image_test_recipe)
@@ -451,6 +467,10 @@ verify-npm-depcheck: verify-tree-prereqs prepare-release-branch ## Depcheck afte
 verify-npm-lint: verify-tree-prereqs prepare-release-branch ## ESLint checks after generation
 	$(_npm_lint_recipe)
 
+.PHONY: verify-npm-format-check
+verify-npm-format-check: verify-tree-prereqs prepare-release-branch ## Prettier checks after generation
+	$(_npm_format_check_recipe)
+
 .PHONY: verify-kustomize-build
 verify-kustomize-build: verify-tree-prereqs kubectl ## Verify alpha-enabled manifests render after generation
 	$(_kustomize_build_verify_recipe)
@@ -489,6 +509,18 @@ ci-lint: golangci-lint
 lint-fix: ## Fix issues found by golangci-lint where possible.
 lint-fix: GOLANGCI_LINT_FIX=--fix
 lint-fix: ci-lint
+
+# The npm fix targets run the local npm, not the container: the container
+# checks cannot write their changes back to the source tree.
+.PHONY: npm-lint-fix
+npm-lint-fix: ## Fix ESLint findings in the KueueViz frontend and e2e tests where possible. Requires Node.js and installed npm dependencies.
+	npm --prefix $(PROJECT_DIR)/cmd/kueueviz/frontend run lint:fix
+	npm --prefix $(PROJECT_DIR)/test/e2e/kueueviz run lint:fix
+
+.PHONY: npm-format
+npm-format: ## Format the KueueViz frontend and e2e tests with Prettier. Requires Node.js and installed npm dependencies.
+	npm --prefix $(PROJECT_DIR)/cmd/kueueviz/frontend run format
+	npm --prefix $(PROJECT_DIR)/test/e2e/kueueviz run format
 
 .PHONY: lint-api
 lint-api: golangci-lint-kal ## Run API-specific linting with custom config.
@@ -541,6 +573,10 @@ npm-depcheck: ## Verify frontend and e2e npm dependencies.
 .PHONY: npm-lint
 npm-lint: ## Run ESLint checks for the KueueViz frontend and e2e tests.
 	$(_npm_lint_recipe)
+
+.PHONY: npm-format-check
+npm-format-check: ## Run Prettier checks for the KueueViz frontend and e2e tests.
+	$(_npm_format_check_recipe)
 
 .PHONY: kustomize-build-verify
 kustomize-build-verify: kubectl ## Validate alpha-enabled manifests render.

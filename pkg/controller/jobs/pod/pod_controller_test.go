@@ -399,6 +399,12 @@ func TestRun(t *testing.T) {
 	roleA := "role-a"
 	gpu := corev1.ResourceName("nvidia.com/gpu")
 	runInfoRoleA := []podset.PodSetInfo{{Name: kueue.NewPodSetReference(roleA)}}
+	invalidStartErr := apierrors.NewInvalid(corev1.SchemeGroupVersion.WithKind("Pod").GroupKind(), "p1", nil)
+	invalidStartInterceptors := interceptor.Funcs{
+		Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			return invalidStartErr
+		},
+	}
 
 	gatedGroupPod := func(name, cpu string) corev1.Pod {
 		return *testingpod.MakePod(name, metav1.NamespaceDefault).
@@ -515,18 +521,19 @@ func TestRun(t *testing.T) {
 	kataRuntimeClass := utiltesting.MakeRuntimeClass("kata", "kata").
 		PodOverhead(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("500m")}).
 		Obj()
-	verifyRoleRequests := map[featuregate.Feature]bool{features.PodIntegrationVerifyRoleRequests: true}
 
 	testCases := map[string]struct {
-		initObjects  []client.Object
-		wl           *kueue.Workload
-		pods         []corev1.Pod
-		runInfo      []podset.PodSetInfo
-		isGroup      bool
-		featureGates map[featuregate.Feature]bool
-		wantErr      error
-		wantPods     []corev1.Pod
-		wantEvents   []utiltesting.EventRecord
+		initObjects   []client.Object
+		wl            *kueue.Workload
+		pods          []corev1.Pod
+		runInfo       []podset.PodSetInfo
+		isGroup       bool
+		interceptors  interceptor.Funcs
+		featureGates  map[featuregate.Feature]bool
+		wantErr       error
+		wantPermanent bool
+		wantPods      []corev1.Pod
+		wantEvents    []utiltesting.EventRecord
 	}{
 		"pod set info > 1 for the single pod": {
 			wl:       utiltestingapi.MakeWorkload("wl", metav1.NamespaceDefault).Obj(),
@@ -535,25 +542,53 @@ func TestRun(t *testing.T) {
 			wantErr:  podset.ErrInvalidPodsetInfo,
 			wantPods: []corev1.Pod{*testingpod.MakePod("test-pod", metav1.NamespaceDefault).Obj()},
 		},
-		"honest group within reservation is ungated": {
-			featureGates: map[featuregate.Feature]bool{features.PodIntegrationVerifyRoleRequests: true},
+		"invalid start for a single pod is permanent": {
+			wl: utiltestingapi.MakeWorkload("wl", metav1.NamespaceDefault).
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+					Request(corev1.ResourceCPU, "1").
+					Obj()).
+				Obj(),
+			pods: []corev1.Pod{*testingpod.MakePod("p1", metav1.NamespaceDefault).
+				Image("", nil).
+				Request(corev1.ResourceCPU, "1").
+				KueueSchedulingGate().
+				Obj()},
+			runInfo:       []podset.PodSetInfo{{Name: kueue.DefaultPodSetName}},
+			interceptors:  invalidStartInterceptors,
+			wantErr:       invalidStartErr,
+			wantPermanent: true,
+			wantPods: []corev1.Pod{*testingpod.MakePod("p1", metav1.NamespaceDefault).
+				Image("", nil).
+				Request(corev1.ResourceCPU, "1").
+				KueueSchedulingGate().
+				Obj()},
+		},
+		"invalid start for a pod group is not permanent": {
 			wl:           wlWithRoleA("1"),
 			pods:         []corev1.Pod{gatedGroupPod("p1", "1"), gatedGroupPod("p2", "1")},
 			runInfo:      runInfoRoleA,
 			isGroup:      true,
-			wantPods:     []corev1.Pod{ungatedGroupPod("p1", "1"), ungatedGroupPod("p2", "1")},
+			interceptors: invalidStartInterceptors,
+			wantErr:      invalidStartErr,
+			wantPods:     []corev1.Pod{gatedGroupPod("p1", "1"), gatedGroupPod("p2", "1")},
+		},
+		"honest group within reservation is ungated": {
+			wl:       wlWithRoleA("1"),
+			pods:     []corev1.Pod{gatedGroupPod("p1", "1"), gatedGroupPod("p2", "1")},
+			runInfo:  runInfoRoleA,
+			isGroup:  true,
+			wantPods: []corev1.Pod{ungatedGroupPod("p1", "1"), ungatedGroupPod("p2", "1")},
 			wantEvents: []utiltesting.EventRecord{
 				{Key: types.NamespacedName{Name: "p1", Namespace: metav1.NamespaceDefault}, EventType: corev1.EventTypeNormal, Reason: jobframework.ReasonStarted},
 				{Key: types.NamespacedName{Name: "p2", Namespace: metav1.NamespaceDefault}, EventType: corev1.EventTypeNormal, Reason: jobframework.ReasonStarted},
 			},
 		},
 		"forged hash requesting more than the role reserves keeps only that pod gated": {
-			featureGates: map[featuregate.Feature]bool{features.PodIntegrationVerifyRoleRequests: true},
-			wl:           wlWithRoleA("1"),
-			pods:         []corev1.Pod{gatedGroupPod("p1", "1"), gatedGroupPod("p2", "2")},
-			runInfo:      runInfoRoleA,
-			isGroup:      true,
-			wantPods:     []corev1.Pod{ungatedGroupPod("p1", "1"), gatedGroupPod("p2", "2")},
+			wl:       wlWithRoleA("1"),
+			pods:     []corev1.Pod{gatedGroupPod("p1", "1"), gatedGroupPod("p2", "2")},
+			runInfo:  runInfoRoleA,
+			isGroup:  true,
+			wantPods: []corev1.Pod{ungatedGroupPod("p1", "1"), gatedGroupPod("p2", "2")},
 			wantEvents: []utiltesting.EventRecord{
 				{Key: types.NamespacedName{Name: "p1", Namespace: metav1.NamespaceDefault}, EventType: corev1.EventTypeNormal, Reason: jobframework.ReasonStarted},
 				{
@@ -565,12 +600,11 @@ func TestRun(t *testing.T) {
 			},
 		},
 		"pod requesting a resource the role reserves none of is kept gated": {
-			featureGates: map[featuregate.Feature]bool{features.PodIntegrationVerifyRoleRequests: true},
-			wl:           wlWithRoleA("1"),
-			pods:         []corev1.Pod{gatedOversizedPod()},
-			runInfo:      runInfoRoleA,
-			isGroup:      true,
-			wantPods:     []corev1.Pod{gatedOversizedPod()},
+			wl:       wlWithRoleA("1"),
+			pods:     []corev1.Pod{gatedOversizedPod()},
+			runInfo:  runInfoRoleA,
+			isGroup:  true,
+			wantPods: []corev1.Pod{gatedOversizedPod()},
 			wantEvents: []utiltesting.EventRecord{{
 				Key:       types.NamespacedName{Name: "p1", Namespace: metav1.NamespaceDefault},
 				EventType: corev1.EventTypeWarning,
@@ -579,19 +613,17 @@ func TestRun(t *testing.T) {
 			}},
 		},
 		"pod requesting less than the role reserves is ungated": {
-			featureGates: map[featuregate.Feature]bool{features.PodIntegrationVerifyRoleRequests: true},
-			wl:           wlWithRoleA("1"),
-			pods:         []corev1.Pod{gatedGroupPod("p1", "500m")},
-			runInfo:      runInfoRoleA,
-			isGroup:      true,
-			wantPods:     []corev1.Pod{ungatedGroupPod("p1", "500m")},
+			wl:       wlWithRoleA("1"),
+			pods:     []corev1.Pod{gatedGroupPod("p1", "500m")},
+			runInfo:  runInfoRoleA,
+			isGroup:  true,
+			wantPods: []corev1.Pod{ungatedGroupPod("p1", "500m")},
 			wantEvents: []utiltesting.EventRecord{
 				{Key: types.NamespacedName{Name: "p1", Namespace: metav1.NamespaceDefault}, EventType: corev1.EventTypeNormal, Reason: jobframework.ReasonStarted},
 			},
 		},
 		"unknown role name is a permanent error": {
-			featureGates: map[featuregate.Feature]bool{features.PodIntegrationVerifyRoleRequests: true},
-			wl:           wlWithRoleA("1"),
+			wl: wlWithRoleA("1"),
 			pods: []corev1.Pod{
 				*testingpod.MakePod("p1", metav1.NamespaceDefault).
 					Image("", nil).
@@ -613,12 +645,11 @@ func TestRun(t *testing.T) {
 			},
 		},
 		"init-container requests above the reservation keep the pod gated": {
-			featureGates: map[featuregate.Feature]bool{features.PodIntegrationVerifyRoleRequests: true},
-			wl:           wlWithRoleA("1"),
-			pods:         []corev1.Pod{gatedInitContainerPod()},
-			runInfo:      runInfoRoleA,
-			isGroup:      true,
-			wantPods:     []corev1.Pod{gatedInitContainerPod()},
+			wl:       wlWithRoleA("1"),
+			pods:     []corev1.Pod{gatedInitContainerPod()},
+			runInfo:  runInfoRoleA,
+			isGroup:  true,
+			wantPods: []corev1.Pod{gatedInitContainerPod()},
 			wantEvents: []utiltesting.EventRecord{{
 				Key:       types.NamespacedName{Name: "p1", Namespace: metav1.NamespaceDefault},
 				EventType: corev1.EventTypeWarning,
@@ -627,12 +658,11 @@ func TestRun(t *testing.T) {
 			}},
 		},
 		"sidecar requests above the reservation keep the pod gated": {
-			featureGates: map[featuregate.Feature]bool{features.PodIntegrationVerifyRoleRequests: true},
-			wl:           wlWithRoleA("1"),
-			pods:         []corev1.Pod{gatedSidecarPod()},
-			runInfo:      runInfoRoleA,
-			isGroup:      true,
-			wantPods:     []corev1.Pod{gatedSidecarPod()},
+			wl:       wlWithRoleA("1"),
+			pods:     []corev1.Pod{gatedSidecarPod()},
+			runInfo:  runInfoRoleA,
+			isGroup:  true,
+			wantPods: []corev1.Pod{gatedSidecarPod()},
 			wantEvents: []utiltesting.EventRecord{{
 				Key:       types.NamespacedName{Name: "p1", Namespace: metav1.NamespaceDefault},
 				EventType: corev1.EventTypeWarning,
@@ -641,12 +671,11 @@ func TestRun(t *testing.T) {
 			}},
 		},
 		"pod-level resource requests above the reservation keep the pod gated": {
-			featureGates: map[featuregate.Feature]bool{features.PodIntegrationVerifyRoleRequests: true},
-			wl:           wlWithRoleA("1"),
-			pods:         []corev1.Pod{gatedPodLevelResourcesPod()},
-			runInfo:      runInfoRoleA,
-			isGroup:      true,
-			wantPods:     []corev1.Pod{gatedPodLevelResourcesPod()},
+			wl:       wlWithRoleA("1"),
+			pods:     []corev1.Pod{gatedPodLevelResourcesPod()},
+			runInfo:  runInfoRoleA,
+			isGroup:  true,
+			wantPods: []corev1.Pod{gatedPodLevelResourcesPod()},
 			wantEvents: []utiltesting.EventRecord{{
 				Key:       types.NamespacedName{Name: "p1", Namespace: metav1.NamespaceDefault},
 				EventType: corev1.EventTypeWarning,
@@ -655,23 +684,21 @@ func TestRun(t *testing.T) {
 			}},
 		},
 		"pod fitting a role whose template sets only limits is ungated": {
-			featureGates: verifyRoleRequests,
-			wl:           wlWithRoleALimits("1"),
-			pods:         []corev1.Pod{limitsPod("1", true)},
-			runInfo:      runInfoRoleA,
-			isGroup:      true,
-			wantPods:     []corev1.Pod{limitsPod("1", false)},
+			wl:       wlWithRoleALimits("1"),
+			pods:     []corev1.Pod{limitsPod("1", true)},
+			runInfo:  runInfoRoleA,
+			isGroup:  true,
+			wantPods: []corev1.Pod{limitsPod("1", false)},
 			wantEvents: []utiltesting.EventRecord{
 				{Key: types.NamespacedName{Name: "p1", Namespace: metav1.NamespaceDefault}, EventType: corev1.EventTypeNormal, Reason: jobframework.ReasonStarted},
 			},
 		},
 		"pod requesting more than a limits-only role reserves is kept gated": {
-			featureGates: verifyRoleRequests,
-			wl:           wlWithRoleALimits("1"),
-			pods:         []corev1.Pod{limitsPod("2", true)},
-			runInfo:      runInfoRoleA,
-			isGroup:      true,
-			wantPods:     []corev1.Pod{limitsPod("2", true)},
+			wl:       wlWithRoleALimits("1"),
+			pods:     []corev1.Pod{limitsPod("2", true)},
+			runInfo:  runInfoRoleA,
+			isGroup:  true,
+			wantPods: []corev1.Pod{limitsPod("2", true)},
 			wantEvents: []utiltesting.EventRecord{{
 				Key:       types.NamespacedName{Name: "p1", Namespace: metav1.NamespaceDefault},
 				EventType: corev1.EventTypeWarning,
@@ -680,25 +707,23 @@ func TestRun(t *testing.T) {
 			}},
 		},
 		"pod fitting a role whose requests come from the LimitRange defaultRequest is ungated": {
-			featureGates: verifyRoleRequests,
-			initObjects:  []client.Object{defaultRequestLimitRange},
-			wl:           wlWithRoleANoRequests,
-			pods:         []corev1.Pod{gatedGroupPod("p1", "1")},
-			runInfo:      runInfoRoleA,
-			isGroup:      true,
-			wantPods:     []corev1.Pod{ungatedGroupPod("p1", "1")},
+			initObjects: []client.Object{defaultRequestLimitRange},
+			wl:          wlWithRoleANoRequests,
+			pods:        []corev1.Pod{gatedGroupPod("p1", "1")},
+			runInfo:     runInfoRoleA,
+			isGroup:     true,
+			wantPods:    []corev1.Pod{ungatedGroupPod("p1", "1")},
 			wantEvents: []utiltesting.EventRecord{
 				{Key: types.NamespacedName{Name: "p1", Namespace: metav1.NamespaceDefault}, EventType: corev1.EventTypeNormal, Reason: jobframework.ReasonStarted},
 			},
 		},
 		"pod requesting more than the LimitRange defaultRequest is kept gated": {
-			featureGates: verifyRoleRequests,
-			initObjects:  []client.Object{defaultRequestLimitRange},
-			wl:           wlWithRoleANoRequests,
-			pods:         []corev1.Pod{gatedGroupPod("p1", "2")},
-			runInfo:      runInfoRoleA,
-			isGroup:      true,
-			wantPods:     []corev1.Pod{gatedGroupPod("p1", "2")},
+			initObjects: []client.Object{defaultRequestLimitRange},
+			wl:          wlWithRoleANoRequests,
+			pods:        []corev1.Pod{gatedGroupPod("p1", "2")},
+			runInfo:     runInfoRoleA,
+			isGroup:     true,
+			wantPods:    []corev1.Pod{gatedGroupPod("p1", "2")},
 			wantEvents: []utiltesting.EventRecord{{
 				Key:       types.NamespacedName{Name: "p1", Namespace: metav1.NamespaceDefault},
 				EventType: corev1.EventTypeWarning,
@@ -707,20 +732,18 @@ func TestRun(t *testing.T) {
 			}},
 		},
 		"pod with RuntimeClass overhead fitting its role is ungated": {
-			featureGates: verifyRoleRequests,
-			initObjects:  []client.Object{kataRuntimeClass},
-			wl:           wlWithRoleARuntimeClass,
-			pods:         []corev1.Pod{runtimeClassPod(true)},
-			runInfo:      runInfoRoleA,
-			isGroup:      true,
-			wantPods:     []corev1.Pod{runtimeClassPod(false)},
+			initObjects: []client.Object{kataRuntimeClass},
+			wl:          wlWithRoleARuntimeClass,
+			pods:        []corev1.Pod{runtimeClassPod(true)},
+			runInfo:     runInfoRoleA,
+			isGroup:     true,
+			wantPods:    []corev1.Pod{runtimeClassPod(false)},
 			wantEvents: []utiltesting.EventRecord{
 				{Key: types.NamespacedName{Name: "p1", Namespace: metav1.NamespaceDefault}, EventType: corev1.EventTypeNormal, Reason: jobframework.ReasonStarted},
 			},
 		},
 		"RuntimeClass overhead increase keeps an oversized replacement pod gated": {
-			featureGates: verifyRoleRequests,
-			initObjects:  []client.Object{kataRuntimeClass},
+			initObjects: []client.Object{kataRuntimeClass},
 			wl: utiltestingapi.MakeWorkload("wl", metav1.NamespaceDefault).
 				PodSets(*utiltestingapi.MakePodSet(kueue.NewPodSetReference(roleA), 2).
 					Request(corev1.ResourceCPU, "1").RuntimeClass("kata").
@@ -739,7 +762,6 @@ func TestRun(t *testing.T) {
 			}},
 		},
 		"RuntimeClass overhead increase still allows a pod fitting the original role": {
-			featureGates: verifyRoleRequests,
 			initObjects: []client.Object{utiltesting.MakeRuntimeClass("kata", "kata").
 				PodOverhead(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")}).Obj()},
 			wl: utiltestingapi.MakeWorkload("wl", metav1.NamespaceDefault).
@@ -757,7 +779,6 @@ func TestRun(t *testing.T) {
 			}},
 		},
 		"RuntimeClass overhead decrease preserves the original role overhead": {
-			featureGates: verifyRoleRequests,
 			initObjects: []client.Object{utiltesting.MakeRuntimeClass("kata", "kata").
 				PodOverhead(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("100m")}).Obj()},
 			wl: utiltestingapi.MakeWorkload("wl", metav1.NamespaceDefault).
@@ -854,6 +875,7 @@ func TestRun(t *testing.T) {
 				WithIndex(&corev1.LimitRange{}, utilindexer.LimitRangeHasContainerOrPodType, utilindexer.IndexLimitRangeHasContainerOrPodType).
 				WithObjects(tc.initObjects...).
 				WithLists(&corev1.PodList{Items: tc.pods}).
+				WithInterceptorFuncs(tc.interceptors).
 				Build()
 			recorder := &utiltesting.EventRecorder{}
 
@@ -862,8 +884,9 @@ func TestRun(t *testing.T) {
 			if diff := cmp.Diff(tc.wantErr, gotErr, cmpopts.EquateErrors()); diff != "" {
 				t.Errorf("error mismatch (-want +got):\n%s", diff)
 			}
-			if tc.wantErr != nil && podset.IsPermanent(tc.wantErr) && !podset.IsPermanent(gotErr) {
-				t.Errorf("got error %v, want permanent", gotErr)
+			wantPermanent := podset.IsPermanent(tc.wantErr) || tc.wantPermanent
+			if gotPermanent := podset.IsPermanent(gotErr); gotPermanent != wantPermanent {
+				t.Errorf("got permanent = %t, want %t (error: %v)", gotPermanent, wantPermanent, gotErr)
 			}
 
 			gotPods := make([]corev1.Pod, len(tc.pods))
@@ -3591,7 +3614,6 @@ func TestReconciler(t *testing.T) {
 			},
 		},
 		"scheduling gate is removed for all pods in the group if workload is admitted": {
-			featureGates: map[featuregate.Feature]bool{features.PodIntegrationVerifyRoleRequests: true},
 			initObjects: []client.Object{
 				utiltestingapi.MakeResourceFlavor("unit-test-flavor").NodeLabel(corev1.LabelArchStable, "arm64").Obj(),
 			},
@@ -3698,7 +3720,6 @@ func TestReconciler(t *testing.T) {
 			},
 		},
 		"scheduling gate is kept for a group pod requesting more than its role reserves": {
-			featureGates: map[featuregate.Feature]bool{features.PodIntegrationVerifyRoleRequests: true},
 			initObjects: []client.Object{
 				utiltestingapi.MakeResourceFlavor("unit-test-flavor").NodeLabel(corev1.LabelArchStable, "arm64").Obj(),
 			},
@@ -4374,7 +4395,6 @@ func TestReconciler(t *testing.T) {
 			},
 		},
 		"replacement pod should be started for pod group of size 1": {
-			featureGates: map[featuregate.Feature]bool{features.PodIntegrationVerifyRoleRequests: true},
 			pods: []corev1.Pod{
 				*basePodWrapper.
 					Clone().
@@ -4467,7 +4487,6 @@ func TestReconciler(t *testing.T) {
 			},
 		},
 		"replacement pod should be started for set of Running, Failed, Succeeded pods": {
-			featureGates: map[featuregate.Feature]bool{features.PodIntegrationVerifyRoleRequests: true},
 			pods: []corev1.Pod{
 				*basePodWrapper.
 					Clone().
@@ -6192,7 +6211,6 @@ func TestReconciler(t *testing.T) {
 					Obj(),
 			},
 			workloadCmpOpts: defaultWorkloadCmpOpts,
-			featureGates:    map[featuregate.Feature]bool{features.DeclareWorkloadFailureOnUnretriablePodGroups: true},
 			wantEvents: []utiltesting.EventRecord{
 				{
 					Key:       types.NamespacedName{Name: "pod", Namespace: "ns"},
@@ -8897,7 +8915,6 @@ func TestReconciler(t *testing.T) {
 			},
 		},
 		"deleted unschedulable pods are finalized": {
-			featureGates: map[featuregate.Feature]bool{features.PodIntegrationVerifyRoleRequests: true},
 			pods: []corev1.Pod{
 				*basePodWrapper.
 					Clone().
@@ -11194,12 +11211,9 @@ func TestReconciler_ExcessPodDeletedWhileClusterQueueIsDeleted(t *testing.T) {
 func TestPod_IsActive(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 
-	type fields struct {
-		pod  corev1.Pod
-		list corev1.PodList
-	}
 	tests := map[string]struct {
-		fields                 fields
+		pod                    corev1.Pod
+		list                   corev1.PodList
 		enableFastQuotaRelease bool
 		want                   bool
 	}{
@@ -11207,69 +11221,63 @@ func TestPod_IsActive(t *testing.T) {
 			want: false,
 		},
 		"PodGroup_NotActive": {
-			fields: fields{
-				list: corev1.PodList{
-					Items: []corev1.Pod{
-						{
-							Name:                       "deleted-with-expired-grace",
-							DeletionTimestamp:          new(metav1.NewTime(now.Add(-time.Minute))),
-							DeletionGracePeriodSeconds: new(int64(30)),
-							Status:                     corev1.PodStatus{Phase: corev1.PodRunning},
-						},
-						{
-							Name:   "succeeded",
-							Status: corev1.PodStatus{Phase: corev1.PodSucceeded},
-						},
-						{
-							Name:   "failed",
-							Status: corev1.PodStatus{Phase: corev1.PodFailed},
-						},
+			list: corev1.PodList{
+				Items: []corev1.Pod{
+					{
+						Name:                       "deleted-with-expired-grace",
+						DeletionTimestamp:          new(metav1.NewTime(now.Add(-time.Minute))),
+						DeletionGracePeriodSeconds: new(int64(30)),
+						Status:                     corev1.PodStatus{Phase: corev1.PodRunning},
+					},
+					{
+						Name:   "succeeded",
+						Status: corev1.PodStatus{Phase: corev1.PodSucceeded},
+					},
+					{
+						Name:   "failed",
+						Status: corev1.PodStatus{Phase: corev1.PodFailed},
 					},
 				},
 			},
 		},
 		"PodGroup_GatedRunning_NotActive": {
-			fields: fields{
-				list: corev1.PodList{
-					Items: []corev1.Pod{
-						{
-							Name: "gated-running",
-							Spec: corev1.PodSpec{
-								SchedulingGates: []corev1.PodSchedulingGate{
-									{Name: podconstants.SchedulingGateName},
-								},
+			list: corev1.PodList{
+				Items: []corev1.Pod{
+					{
+						Name: "gated-running",
+						Spec: corev1.PodSpec{
+							SchedulingGates: []corev1.PodSchedulingGate{
+								{Name: podconstants.SchedulingGateName},
 							},
-							Status: corev1.PodStatus{Phase: corev1.PodRunning},
 						},
+						Status: corev1.PodStatus{Phase: corev1.PodRunning},
 					},
 				},
 			},
 			want: false,
 		},
 		"PodGroup_Active": {
-			fields: fields{
-				list: corev1.PodList{
-					Items: []corev1.Pod{
-						{
-							Name:                       "deleted-with-expired-grace",
-							DeletionTimestamp:          new(metav1.NewTime(now.Add(-time.Minute))),
-							DeletionGracePeriodSeconds: new(int64(30)),
-							Status:                     corev1.PodStatus{Phase: corev1.PodRunning},
-						},
-						{
-							Name:   "succeeded",
-							Status: corev1.PodStatus{Phase: corev1.PodSucceeded},
-						},
-						{
-							Name:   "failed",
-							Status: corev1.PodStatus{Phase: corev1.PodFailed},
-						},
-						{
-							Name:                       "deleted-within-grace",
-							DeletionTimestamp:          new(metav1.NewTime(now.Add(30 * time.Second))),
-							DeletionGracePeriodSeconds: new(int64(90)),
-							Status:                     corev1.PodStatus{Phase: corev1.PodRunning},
-						},
+			list: corev1.PodList{
+				Items: []corev1.Pod{
+					{
+						Name:                       "deleted-with-expired-grace",
+						DeletionTimestamp:          new(metav1.NewTime(now.Add(-time.Minute))),
+						DeletionGracePeriodSeconds: new(int64(30)),
+						Status:                     corev1.PodStatus{Phase: corev1.PodRunning},
+					},
+					{
+						Name:   "succeeded",
+						Status: corev1.PodStatus{Phase: corev1.PodSucceeded},
+					},
+					{
+						Name:   "failed",
+						Status: corev1.PodStatus{Phase: corev1.PodFailed},
+					},
+					{
+						Name:                       "deleted-within-grace",
+						DeletionTimestamp:          new(metav1.NewTime(now.Add(30 * time.Second))),
+						DeletionGracePeriodSeconds: new(int64(90)),
+						Status:                     corev1.PodStatus{Phase: corev1.PodRunning},
 					},
 				},
 			},
@@ -11277,15 +11285,13 @@ func TestPod_IsActive(t *testing.T) {
 		},
 		"FastQuotaRelease_PodWithDeletionTimestamp_Inactive": {
 			enableFastQuotaRelease: true,
-			fields: fields{
-				list: corev1.PodList{
-					Items: []corev1.Pod{
-						{
-							Name:                       "terminating-within-grace",
-							DeletionTimestamp:          new(metav1.NewTime(now.Add(30 * time.Second))),
-							DeletionGracePeriodSeconds: new(int64(90)),
-							Status:                     corev1.PodStatus{Phase: corev1.PodRunning},
-						},
+			list: corev1.PodList{
+				Items: []corev1.Pod{
+					{
+						Name:                       "terminating-within-grace",
+						DeletionTimestamp:          new(metav1.NewTime(now.Add(30 * time.Second))),
+						DeletionGracePeriodSeconds: new(int64(90)),
+						Status:                     corev1.PodStatus{Phase: corev1.PodRunning},
 					},
 				},
 			},
@@ -11293,15 +11299,13 @@ func TestPod_IsActive(t *testing.T) {
 		},
 		"FastQuotaRelease_Disabled_PodWithDeletionTimestampWithinGrace_Active": {
 			enableFastQuotaRelease: false,
-			fields: fields{
-				list: corev1.PodList{
-					Items: []corev1.Pod{
-						{
-							Name:                       "terminating-within-grace",
-							DeletionTimestamp:          new(metav1.NewTime(now.Add(30 * time.Second))),
-							DeletionGracePeriodSeconds: new(int64(90)),
-							Status:                     corev1.PodStatus{Phase: corev1.PodRunning},
-						},
+			list: corev1.PodList{
+				Items: []corev1.Pod{
+					{
+						Name:                       "terminating-within-grace",
+						DeletionTimestamp:          new(metav1.NewTime(now.Add(30 * time.Second))),
+						DeletionGracePeriodSeconds: new(int64(90)),
+						Status:                     corev1.PodStatus{Phase: corev1.PodRunning},
 					},
 				},
 			},
@@ -11309,15 +11313,13 @@ func TestPod_IsActive(t *testing.T) {
 		},
 		"FastQuotaRelease_Disabled_PodPastDeletionTimestamp_Inactive": {
 			enableFastQuotaRelease: false,
-			fields: fields{
-				list: corev1.PodList{
-					Items: []corev1.Pod{
-						{
-							Name:                       "terminating-past-deadline",
-							DeletionTimestamp:          new(metav1.NewTime(now.Add(-10 * time.Second))),
-							DeletionGracePeriodSeconds: new(int64(90)),
-							Status:                     corev1.PodStatus{Phase: corev1.PodRunning},
-						},
+			list: corev1.PodList{
+				Items: []corev1.Pod{
+					{
+						Name:                       "terminating-past-deadline",
+						DeletionTimestamp:          new(metav1.NewTime(now.Add(-10 * time.Second))),
+						DeletionGracePeriodSeconds: new(int64(90)),
+						Status:                     corev1.PodStatus{Phase: corev1.PodRunning},
 					},
 				},
 			},
@@ -11325,15 +11327,13 @@ func TestPod_IsActive(t *testing.T) {
 		},
 		"FastQuotaRelease_Disabled_PodAtDeletionTimestamp_Active": {
 			enableFastQuotaRelease: false,
-			fields: fields{
-				list: corev1.PodList{
-					Items: []corev1.Pod{
-						{
-							Name:                       "terminating-at-deadline",
-							DeletionTimestamp:          new(metav1.NewTime(now)),
-							DeletionGracePeriodSeconds: new(int64(90)),
-							Status:                     corev1.PodStatus{Phase: corev1.PodRunning},
-						},
+			list: corev1.PodList{
+				Items: []corev1.Pod{
+					{
+						Name:                       "terminating-at-deadline",
+						DeletionTimestamp:          new(metav1.NewTime(now)),
+						DeletionGracePeriodSeconds: new(int64(90)),
+						Status:                     corev1.PodStatus{Phase: corev1.PodRunning},
 					},
 				},
 			},
@@ -11341,19 +11341,17 @@ func TestPod_IsActive(t *testing.T) {
 		},
 		"FastQuotaRelease_MixedGroup_SomeTerminating_SomeRunning": {
 			enableFastQuotaRelease: true,
-			fields: fields{
-				list: corev1.PodList{
-					Items: []corev1.Pod{
-						{
-							Name:                       "terminating-pod",
-							DeletionTimestamp:          new(metav1.NewTime(now.Add(-10 * time.Second))),
-							DeletionGracePeriodSeconds: new(int64(90)),
-							Status:                     corev1.PodStatus{Phase: corev1.PodRunning},
-						},
-						{
-							Name:   "running-pod",
-							Status: corev1.PodStatus{Phase: corev1.PodRunning},
-						},
+			list: corev1.PodList{
+				Items: []corev1.Pod{
+					{
+						Name:                       "terminating-pod",
+						DeletionTimestamp:          new(metav1.NewTime(now.Add(-10 * time.Second))),
+						DeletionGracePeriodSeconds: new(int64(90)),
+						Status:                     corev1.PodStatus{Phase: corev1.PodRunning},
+					},
+					{
+						Name:   "running-pod",
+						Status: corev1.PodStatus{Phase: corev1.PodRunning},
 					},
 				},
 			},
@@ -11361,21 +11359,19 @@ func TestPod_IsActive(t *testing.T) {
 		},
 		"FastQuotaRelease_AllTerminating": {
 			enableFastQuotaRelease: true,
-			fields: fields{
-				list: corev1.PodList{
-					Items: []corev1.Pod{
-						{
-							Name:                       "terminating-pod-1",
-							DeletionTimestamp:          new(metav1.NewTime(now.Add(-10 * time.Second))),
-							DeletionGracePeriodSeconds: new(int64(90)),
-							Status:                     corev1.PodStatus{Phase: corev1.PodRunning},
-						},
-						{
-							Name:                       "terminating-pod-2",
-							DeletionTimestamp:          new(metav1.NewTime(now.Add(-5 * time.Second))),
-							DeletionGracePeriodSeconds: new(int64(300)),
-							Status:                     corev1.PodStatus{Phase: corev1.PodRunning},
-						},
+			list: corev1.PodList{
+				Items: []corev1.Pod{
+					{
+						Name:                       "terminating-pod-1",
+						DeletionTimestamp:          new(metav1.NewTime(now.Add(-10 * time.Second))),
+						DeletionGracePeriodSeconds: new(int64(90)),
+						Status:                     corev1.PodStatus{Phase: corev1.PodRunning},
+					},
+					{
+						Name:                       "terminating-pod-2",
+						DeletionTimestamp:          new(metav1.NewTime(now.Add(-5 * time.Second))),
+						DeletionGracePeriodSeconds: new(int64(300)),
+						Status:                     corev1.PodStatus{Phase: corev1.PodRunning},
 					},
 				},
 			},
@@ -11386,8 +11382,8 @@ func TestPod_IsActive(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			features.SetFeatureGateDuringTest(t, features.FastQuotaReleaseInPodIntegration, tt.enableFastQuotaRelease)
 			p := &Pod{
-				pod:   tt.fields.pod,
-				list:  tt.fields.list,
+				pod:   tt.pod,
+				list:  tt.list,
 				clock: testingclock.NewFakeClock(now),
 			}
 			if got := p.IsActive(); got != tt.want {

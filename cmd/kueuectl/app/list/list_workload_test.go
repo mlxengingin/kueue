@@ -17,6 +17,7 @@ limitations under the License.
 package list
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -56,20 +57,27 @@ import (
 func TestWorkloadCmd(t *testing.T) {
 	testStartTime := time.Now()
 
+	type listRequest struct {
+		LabelSelector string
+		Continue      string
+	}
+
 	testCases := map[string]struct {
-		ns                     string
-		apiResourceLists       []*metav1.APIResourceList
-		pendingWorkloads       []visibility.PendingWorkload
-		pendingSummaryNotFound bool
-		objs                   []runtime.Object
-		args                   []string
-		mapperKinds            []schema.GroupVersionKind
-		job                    []runtime.Object
+		ns               string
+		apiResourceLists []*metav1.APIResourceList
+		pendingWorkloads []visibility.PendingWorkload
+		// pendingSummaryErr, if set, is returned for get clusterqueues (pendingworkloads summary).
+		pendingSummaryErr func(name string) error
+		objs              []runtime.Object
+		args              []string
+		mapperKinds       []schema.GroupVersionKind
+		job               []runtime.Object
 		// typedJob makes the REST client return job as a typed object instead of Unstructured.
 		typedJob bool
 		// forbiddenLocalQueues makes Get on these LocalQueues return Forbidden.
 		forbiddenLocalQueues  []string
 		listPages             []runtime.Object
+		wantListRequests      []listRequest
 		wantAuxiliaryGetCalls map[string]int
 		wantOut               string
 		wantOutErr            string
@@ -974,6 +982,82 @@ wl1               j1         lq1          cq1            PENDING   12           
 wl2               j2         lq2          cq2            PENDING   22                              120m
 `,
 		},
+		"should print workload list when ClusterQueue pendingworkloads is Forbidden": {
+			pendingSummaryErr: func(name string) error {
+				return apierrors.NewForbidden(kueue.Resource("clusterqueues"), name, nil)
+			},
+			objs: []runtime.Object{
+				utiltestingapi.MakeWorkload("wl1", metav1.NamespaceDefault).
+					OwnerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "j1", "test-uid").
+					Queue("lq1").
+					Active(true).
+					Admission(utiltestingapi.MakeAdmission("cq1").Obj()).
+					Creation(testStartTime.Add(-1 * time.Hour).Truncate(time.Second)).
+					Obj(),
+			},
+			wantOut: `NAME   JOB TYPE   JOB NAME   LOCALQUEUE   CLUSTERQUEUE   STATUS    POSITION IN QUEUE   EXEC TIME   AGE
+wl1               j1         lq1          cq1            PENDING                                   60m
+`,
+			wantOutErr: "Warning: no access to clusterqueues/pendingworkloads; POSITION IN QUEUE is empty\n",
+			wantAuxiliaryGetCalls: map[string]int{
+				"clusterqueues": 1,
+				"discovery":     1,
+			},
+		},
+		"should warn once when ClusterQueue pendingworkloads is Forbidden across pages": {
+			pendingSummaryErr: func(name string) error {
+				return apierrors.NewForbidden(kueue.Resource("clusterqueues"), name, nil)
+			},
+			listPages: []runtime.Object{
+				&kueue.WorkloadList{
+					Continue: "page2",
+					Items: []kueue.Workload{
+						*utiltestingapi.MakeWorkload("wl1", metav1.NamespaceDefault).
+							OwnerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "j1", "uid1").
+							Queue("lq1").
+							Active(true).
+							Admission(utiltestingapi.MakeAdmission("cq1").Obj()).
+							Creation(testStartTime.Add(-2 * time.Hour).Truncate(time.Second)).
+							Obj(),
+					},
+				},
+				&kueue.WorkloadList{
+					Items: []kueue.Workload{
+						*utiltestingapi.MakeWorkload("wl2", metav1.NamespaceDefault).
+							OwnerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "j2", "uid2").
+							Queue("lq2").
+							Active(true).
+							Admission(utiltestingapi.MakeAdmission("cq2").Obj()).
+							Creation(testStartTime.Add(-1 * time.Hour).Truncate(time.Second)).
+							Obj(),
+					},
+				},
+			},
+			wantOut: `NAME   JOB TYPE   JOB NAME   LOCALQUEUE   CLUSTERQUEUE   STATUS    POSITION IN QUEUE   EXEC TIME   AGE
+wl1               j1         lq1          cq1            PENDING                                   120m
+wl2               j2         lq2          cq2            PENDING                                   60m
+`,
+			wantOutErr: "Warning: no access to clusterqueues/pendingworkloads; POSITION IN QUEUE is empty\n",
+			wantAuxiliaryGetCalls: map[string]int{
+				"clusterqueues": 2,
+				"discovery":     1,
+			},
+		},
+		"should fail when ClusterQueue pendingworkloads returns InternalError": {
+			pendingSummaryErr: func(name string) error {
+				return apierrors.NewInternalError(errors.New("boom"))
+			},
+			objs: []runtime.Object{
+				utiltestingapi.MakeWorkload("wl1", metav1.NamespaceDefault).
+					OwnerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "j1", "test-uid").
+					Queue("lq1").
+					Active(true).
+					Admission(utiltestingapi.MakeAdmission("cq1").Obj()).
+					Creation(testStartTime.Add(-1 * time.Hour).Truncate(time.Second)).
+					Obj(),
+			},
+			wantErr: "Internal error occurred: boom",
+		},
 		"should reuse auxiliary resources across workload list pages": {
 			apiResourceLists: []*metav1.APIResourceList{
 				{
@@ -1073,7 +1157,9 @@ ns-b        wl2    job.batch   j2         lq1          cq-b           PENDING   
 			},
 		},
 		"should reuse NotFound auxiliary resources across workload list pages": {
-			pendingSummaryNotFound: true,
+			pendingSummaryErr: func(name string) error {
+				return apierrors.NewNotFound(kueue.Resource("clusterqueues"), name)
+			},
 			listPages: []runtime.Object{
 				&kueue.WorkloadList{
 					Continue: "page2",
@@ -1193,6 +1279,39 @@ metadata: {}
 			wantOut: `NAME   JOB TYPE    JOB NAME   LOCALQUEUE   CLUSTERQUEUE   STATUS    POSITION IN QUEUE   EXEC TIME   AGE
 wl1    job.batch   job-test   lq1          cq1            PENDING                                   120m
 `,
+		},
+		"should fall back to owner references after all job uid pages are empty": {
+			args:        []string{"--for", "job.batch/job-test", "-l", "app=foo", "-o", "jsonpath={.items[*].metadata.name}"},
+			mapperKinds: []schema.GroupVersionKind{batchv1.SchemeGroupVersion.WithKind("Job")},
+			job: []runtime.Object{
+				&batchv1.Job{Name: "job-test", Namespace: metav1.NamespaceDefault, UID: "job-test-uid"},
+			},
+			listPages: []runtime.Object{
+				&kueue.WorkloadList{Continue: "page2"},
+				&kueue.WorkloadList{Continue: "page3"},
+				&kueue.WorkloadList{},
+			},
+			wantListRequests: []listRequest{
+				{LabelSelector: "app=foo," + constants.JobUIDLabel + "=job-test-uid"},
+				{LabelSelector: "app=foo," + constants.JobUIDLabel + "=job-test-uid", Continue: "page2"},
+				{LabelSelector: "app=foo," + constants.JobUIDLabel + "=job-test-uid", Continue: "page3"},
+				{LabelSelector: "app=foo"},
+			},
+			// Let the fake client apply the fallback selector to these Workloads.
+			objs: []runtime.Object{
+				utiltestingapi.MakeWorkload("owned", metav1.NamespaceDefault).
+					Label("app", "foo").
+					OwnerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "job-test", "job-test-uid").
+					Obj(),
+				utiltestingapi.MakeWorkload("other-app", metav1.NamespaceDefault).
+					Label("app", "bar").
+					OwnerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "job-test", "job-test-uid").
+					Obj(),
+				utiltestingapi.MakeWorkload("unrelated", metav1.NamespaceDefault).
+					Label("app", "foo").
+					Obj(),
+			},
+			wantOut: "owned",
 		},
 		"should list each workload once when the job uid search spans pages": {
 			args: []string{"--for", "job.batch/job-test"},
@@ -1572,8 +1691,9 @@ wl1                          lq1          cq1            PENDING                
 
 			clientset.PrependReactor("get", "clusterqueues", func(action kubetesting.Action) (handled bool, ret runtime.Object, err error) {
 				auxiliaryGetCalls["clusterqueues"]++
-				if tc.pendingSummaryNotFound {
-					return true, nil, apierrors.NewNotFound(kueue.Resource("clusterqueues"), action.(kubetesting.GetAction).GetName())
+				name := action.(kubetesting.GetAction).GetName()
+				if tc.pendingSummaryErr != nil {
+					return true, nil, tc.pendingSummaryErr(name)
 				}
 				obj := &visibility.PendingWorkloadsSummary{Items: tc.pendingWorkloads}
 				return true, obj, err
@@ -1601,6 +1721,19 @@ wl1                          lq1          cq1            PENDING                
 			gotOutErr := outErr.String()
 			if diff := cmp.Diff(tc.wantOutErr, gotOutErr); diff != "" {
 				t.Errorf("Unexpected output (-want/+got)\n%s", diff)
+			}
+
+			if tc.wantListRequests != nil {
+				var gotListRequests []listRequest
+				for _, action := range clientset.Actions() {
+					if action.Matches("list", "workloads") {
+						opts := action.(kubetesting.ListActionImpl).GetListOptions()
+						gotListRequests = append(gotListRequests, listRequest{LabelSelector: opts.LabelSelector, Continue: opts.Continue})
+					}
+				}
+				if diff := cmp.Diff(tc.wantListRequests, gotListRequests); diff != "" {
+					t.Errorf("Unexpected Workload list requests (-want/+got)\n%s", diff)
+				}
 			}
 
 			if tc.wantAuxiliaryGetCalls != nil {
