@@ -21,6 +21,7 @@ import (
 	"context"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -40,6 +41,7 @@ import (
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/cache/hierarchy"
 	queueafs "sigs.k8s.io/kueue/pkg/cache/queue/afs"
+	"sigs.k8s.io/kueue/pkg/controller/constants"
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/metrics"
 	"sigs.k8s.io/kueue/pkg/resources"
@@ -418,6 +420,7 @@ func (c *ClusterQueue) PushOrUpdate(wInfo *workload.Info) {
 		if !specChangedSinceEval &&
 			equality.Semantic.DeepEqual(oldInfo.Obj.Spec, wInfo.Obj.Spec) &&
 			!admissibilityStatusChanged(oldInfo.Obj, wInfo.Obj) &&
+			oldInfo.Obj.Annotations[constants.QueueRankAnnotation] == wInfo.Obj.Annotations[constants.QueueRankAnnotation] &&
 			!draRequestsChanged(oldInfo, wInfo) {
 			c.workloads.UpdateInadmissible(key, oldInfo, wInfo)
 			return
@@ -918,6 +921,18 @@ func baseCompareFunc(log logr.Logger, wo workload.Ordering, stickyMatches func(w
 			return cmpResult
 		}
 
+		aRank, aHasRank := parseQueueRank(a.Obj)
+		bRank, bHasRank := parseQueueRank(b.Obj)
+		if aHasRank != bHasRank {
+			if aHasRank {
+				return -1
+			}
+			return 1
+		}
+		if aHasRank && aRank != bRank {
+			return cmp.Compare(aRank, bRank)
+		}
+
 		tA := wo.GetQueueOrderTimestamp(a.Obj)
 		tB := wo.GetQueueOrderTimestamp(b.Obj)
 		if !tA.Equal(tB) {
@@ -995,4 +1010,19 @@ func (c *ClusterQueue) UpdateLocalQueueWeight(lqKey utilqueue.LocalQueueReferenc
 	}
 	c.lqWeights[lqKey] = weight
 	c.workloads.RebuildActiveHeap()
+}
+
+func parseQueueRank(wl *kueue.Workload) (int, bool) {
+	if wl == nil {
+		return 0, false
+	}
+	raw := strings.TrimSpace(wl.Annotations[constants.QueueRankAnnotation])
+	if raw == "" {
+		return 0, false
+	}
+	rank, err := strconv.Atoi(raw)
+	if err != nil || rank <= 0 {
+		return 0, false
+	}
+	return rank, true
 }

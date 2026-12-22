@@ -1271,6 +1271,9 @@ func (r *JobReconciler) syncWorkloadSliceState(ctx context.Context, job GenericJ
 	if err := r.updateWorkloadPriorityAndQueueName(ctx, job, live...); err != nil {
 		return err
 	}
+	if err := UpdateQueueRankAnnotation(ctx, r.client, job.Object(), live...); err != nil {
+		return err
+	}
 	return UpdatePartialPreemptionAnnotation(ctx, r.client, job.Object(), live...)
 }
 
@@ -1617,6 +1620,10 @@ func (r *JobReconciler) syncMatchingWorkload(ctx context.Context, job GenericJob
 	}
 
 	if err := UpdatePartialPreemptionAnnotation(ctx, r.client, jobObj, match); err != nil {
+		return err
+	}
+
+	if err := UpdateQueueRankAnnotation(ctx, r.client, jobObj, match); err != nil {
 		return err
 	}
 
