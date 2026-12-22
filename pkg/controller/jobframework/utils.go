@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -36,6 +37,7 @@ import (
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	qcache "sigs.k8s.io/kueue/pkg/cache/queue"
 	"sigs.k8s.io/kueue/pkg/constants"
+	controllerconsts "sigs.k8s.io/kueue/pkg/controller/constants"
 	controllerconstants "sigs.k8s.io/kueue/pkg/controller/constants"
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/util/admissioncheck"
@@ -260,6 +262,12 @@ func SetMultiKueueMeta(obj client.Object, workloadName, origin string) {
 func NewWorkload(name string, obj client.Object, podSets []kueue.PodSet, labelKeysToCopy, annotationsToCopy sets.Set[string]) *kueue.Workload {
 	annotations := admissioncheck.FilterProvReqAnnotations(obj.GetAnnotations())
 	maps.Copy(&annotations, maps.FilterKeys(obj.GetAnnotations(), annotationsToCopy.UnsortedList()))
+	if rank := strings.TrimSpace(obj.GetAnnotations()[controllerconsts.QueueRankAnnotation]); rank != "" {
+		if annotations == nil {
+			annotations = make(map[string]string, 1)
+		}
+		annotations[controllerconsts.QueueRankAnnotation] = rank
+	}
 	var wfpr *kueue.WaitForPodsReady
 	if waitforpodsready.WorkloadLevelWaitForPodsReadyEnabled() {
 		var err error
