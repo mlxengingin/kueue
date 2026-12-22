@@ -1,6 +1,6 @@
 # Scalability test
 
-Is a test meant to detect regressions in the Kueue's overall scheduling capabilities. 
+Is a test meant to detect regressions in the Kueue's overall scheduling capabilities.
 
 # Components
 In order to achieve this the following components are used:
@@ -8,11 +8,11 @@ In order to achieve this the following components are used:
 ## Runner
 
 An application able to:
-- generate a set of Kueue specific objects based on a config following the schema of [generator.yaml](`./configs/baseline/generator.yaml`)
+- generate a set of Kueue specific objects based on a config following the schema of [generator.yaml](./configs/baseline/generator.yaml)
 - mimic the execution of the workloads
 - monitor the created object and generate execution statistics based on the received events
 
-Optionally it's able to run an instance of [minimalkueue](#MinimalKueue) in a dedicated [envtest](https://book.kubebuilder.io/reference/envtest.html) environment.
+Optionally it's able to run an instance of [minimalkueue](#minimalkueue) in a dedicated [envtest](https://book.kubebuilder.io/reference/envtest.html) environment.
 
 ## MinimalKueue
 
@@ -24,6 +24,7 @@ It is designed to offer the Kueue scheduling capabilities without any additional
 ## Checker
 
 Checks the results of a performance-scheduler against a set of expected value defined as [rangespec.yaml](configs/baseline/rangespec.yaml).
+The check also fails when a class of the range spec has no results, or when the recorder dropped workload events.
 
 # Usage
 
@@ -78,6 +79,7 @@ between profiles. The files are written as `minimalkueue.cpu.001.prof`, `minimal
 Setting `SCALABILITY_KUEUE_LOGS=1` will save the logs of minimalkueue in `$(PROJECT_DIR)/artifacts/run-performance-scheduler/minimalkueue.out.log` and `$(PROJECT_DIR)/artifacts/run-performance-scheduler/minimalkueue.err.log`
 
 The `qps` and `burst` values are applied to both the runner and MinimalKueue.
+Without them, the runner uses the envtest client defaults (QPS 1000, burst 2000) and MinimalKueue uses its own (QPS 50, burst 100).
 
 Setting `SCALABILITY_SCRAPE_INTERVAL` to an interval value (e.g. `1s`) will expose the metrics of `minimalkueue` and have them collected by the scalability runner in `$(PROJECT_DIR)/artifacts/run-performance-scheduler/metricsDump.tgz` every interval.
 
@@ -92,6 +94,7 @@ Runs the performance-scheduler with minimalkueue and checks the results against 
 ## Scrape result
 
 The scrape result `metricsDump.tgz` contains a set of `<ts>.prometheus` files, where `ts` is the millisecond representation of the epoch time at the moment each scrape was stared and can be used during the import in a visualization tool.
+The runner also tries one more scrape when the run ends.
 
 If an instance of [VictoriaMetrics](https://docs.victoriametrics.com/) listening at `http://localhost:8428` is used, a metrics dump can be imported like:
 
@@ -228,3 +231,23 @@ make test-afs-performance-scheduler
 ```
 
 Performance thresholds are defined in `configs/afs/rangespec.yaml`. They are provisional until CI history exists.
+
+## Fair Sharing
+
+Setting `SCALABILITY_ENABLE_FAIR_SHARING=1` passes `--enableFairSharing`, which sets the `fairSharing`
+config in minimalkueue so the scheduler orders entries and preempts by fair share. Adding
+`SCALABILITY_ENABLE_FAIR_SHARING_REFILL=1` also enables the `FairSharingRefill` feature gate.
+Without it, Fair Sharing runs with the gate disabled whatever its default, so the two settings stay comparable.
+Refill only applies under Fair Sharing, so minimalkueue refuses to start with the gate but without Fair Sharing.
+Both variables apply to `run-performance-scheduler` and the other `run-<config>-performance-scheduler` targets,
+which start minimalkueue. The `*-in-cluster` and MultiKueue targets ignore them, and the thresholds in
+`rangespec.yaml` were measured without Fair Sharing. Unset the enable variables to disable them; any non-empty value,
+including `0`, enables them.
+
+With refill enabled, `SCALABILITY_REFILL_BUDGET=<n>` overrides the per-cycle refill budget for testing; it is not a
+configuration field. A value of `0` exercises the refill path without pulling in any Workload. If unset, the scheduler
+default is used. For example:
+
+```bash
+SCALABILITY_ENABLE_FAIR_SHARING=1 SCALABILITY_ENABLE_FAIR_SHARING_REFILL=1 SCALABILITY_REFILL_BUDGET=2 make run-tas-performance-scheduler
+```

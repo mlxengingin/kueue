@@ -14,25 +14,46 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-import { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
+import {
+  createContext,
+  type ReactNode,
+  use,
+  useCallback,
+  useEffect,
+  useMemo,
+  useState,
+} from "react";
 import { Navigate, useNavigate } from "react-router-dom";
 import { getBackendHttpUrl } from "../utils/urlHelper";
 
-const AuthContext = createContext(null);
+export type AuthMode = "Disabled" | "TokenReview" | null;
 
-export const AuthProvider = ({ children }) => {
+export type AuthContextValue = {
+  token: string | null;
+  login: (newToken: string) => void;
+  logout: () => void;
+  authMode: AuthMode;
+};
+
+const AuthContext = createContext<AuthContextValue | null>(null);
+
+export const AuthProvider = ({ children }: { children: ReactNode }) => {
   const [token, setToken] = useState(() => sessionStorage.getItem("kueueviz_token"));
-  const [authMode, setAuthMode] = useState(null);
+  const [authMode, setAuthMode] = useState<AuthMode>(null);
   const navigate = useNavigate();
 
   useEffect(() => {
-    fetch(`${getBackendHttpUrl()}/auth/status`)
+    const controller = new AbortController();
+
+    fetch(`${getBackendHttpUrl()}/auth/status`, { signal: controller.signal })
       .then((statusResp) => statusResp.json())
       .then((status) => setAuthMode(status.authMode))
       .catch(() => setAuthMode("Disabled"));
+
+    return () => controller.abort();
   }, []);
 
-  const login = useCallback((newToken) => {
+  const login = useCallback((newToken: string) => {
     sessionStorage.setItem("kueueviz_token", newToken);
     setToken(newToken);
   }, []);
@@ -48,32 +69,34 @@ export const AuthProvider = ({ children }) => {
     [token, login, logout, authMode]
   );
 
-  return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
+  return <AuthContext value={value}>{children}</AuthContext>;
 };
 
-export const useAuth = () => {
-  const ctx = useContext(AuthContext);
+export const useAuth = (): AuthContextValue => {
+  const ctx = use(AuthContext);
   if (!ctx) {
     throw new Error("useAuth must be used within AuthProvider");
   }
   return ctx;
 };
 
-export const RequireAuth = ({ children }) => {
+export const RequireAuth = ({ children }: { children: ReactNode }) => {
   const { token, authMode } = useAuth();
   if (authMode === null) return null;
   if (authMode !== "Disabled" && !token) return <Navigate to="/login" replace />;
   return children;
 };
 
-export const useAuthFetch = () => {
+export type AuthFetch = (url: string, options?: RequestInit) => Promise<Response>;
+
+export const useAuthFetch = (): AuthFetch => {
   const { token, logout } = useAuth();
 
   return useCallback(
     async (url, options = {}) => {
-      const headers = { ...options.headers };
+      const headers = new Headers(options.headers);
       if (token) {
-        headers["Authorization"] = `Bearer ${token}`;
+        headers.set("Authorization", `Bearer ${token}`);
       }
 
       const resp = await fetch(url, { ...options, headers });
