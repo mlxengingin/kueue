@@ -1112,6 +1112,13 @@ const (
 	// names it. Disable this gate to leave such objects to the reconcile retry,
 	// which can take up to about 17 minutes.
 	JobsWatchWorkloadPriorityClasses featuregate.Feature = "JobsWatchWorkloadPriorityClasses"
+
+	// owner: @nataliekung
+	// issue: https://github.com/kubernetes-sigs/kueue/issues/16985
+	//
+	// Keeps the quota of a finished RayJob with shutdownAfterJobFinishes and
+	// ttlSecondsAfterFinished reserved until KubeRay deletes its RayCluster.
+	RayJobRetainQuotaUntilClusterShutdown featuregate.Feature = "RayJobRetainQuotaUntilClusterShutdown"
 )
 
 func init() {
@@ -1717,6 +1724,10 @@ var defaultVersionedFeatureGates = map[featuregate.Feature]featuregate.Versioned
 	JobsWatchWorkloadPriorityClasses: {
 		{Version: version.MustParse("0.22"), Default: true, PreRelease: featuregate.Beta},
 	},
+
+	RayJobRetainQuotaUntilClusterShutdown: {
+		{Version: version.MustParse("0.22"), Default: false, PreRelease: featuregate.Alpha},
+	},
 }
 
 var featureGatesPath = field.NewPath("featureGates")
@@ -1726,7 +1737,7 @@ var featureGatesPath = field.NewPath("featureGates")
 func LoadAndValidateFeatureGates(featureGateCLI string, featureGateMap map[string]bool) field.ErrorList {
 	var allErrs field.ErrorList
 	if featureGateCLI != "" && featureGateMap != nil {
-		allErrs = append(allErrs, field.Invalid(featureGatesPath, featureGateMap, "feature gates for CLI and configuration cannot both specified"))
+		allErrs = append(allErrs, field.Invalid(featureGatesPath, featureGateMap, "feature gates for CLI and configuration cannot both be specified"))
 		return allErrs
 	}
 

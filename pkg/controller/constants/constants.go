@@ -99,4 +99,10 @@ const (
 	// The value is a JSON containing timeout in seconds and recoveryTimeout in seconds.
 	// This annotation is alpha-level enabled by the WorkloadLevelWaitForPodsReady.
 	WaitForPodsReadyAnnotation = "kueue.x-k8s.io/wait-for-pods-ready"
+
+	// QueueRankAnnotation is the optional annotation key on a Job or Workload that specifies
+	// a positive-integer queue rank used to order workloads of equal priority.
+	// Smaller values sort earlier; missing, empty, non-positive, or unparseable values
+	// are treated as unranked and sort after any ranked workload.
+	QueueRankAnnotation = "kueue.x-k8s.io/queue-rank"
 )

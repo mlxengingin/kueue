@@ -1,6 +1,6 @@
 # Scalability test
 
-Is a test meant to detect regressions in the Kueue's overall scheduling capabilities. 
+Is a test meant to detect regressions in the Kueue's overall scheduling capabilities.
 
 # Components
 In order to achieve this the following components are used:
@@ -8,11 +8,11 @@ In order to achieve this the following components are used:
 ## Runner
 
 An application able to:
-- generate a set of Kueue specific objects based on a config following the schema of [generator.yaml](`./configs/baseline/generator.yaml`)
+- generate a set of Kueue specific objects based on a config following the schema of [generator.yaml](./configs/baseline/generator.yaml)
 - mimic the execution of the workloads
 - monitor the created object and generate execution statistics based on the received events
 
-Optionally it's able to run an instance of [minimalkueue](#MinimalKueue) in a dedicated [envtest](https://book.kubebuilder.io/reference/envtest.html) environment.
+Optionally it's able to run an instance of [minimalkueue](#minimalkueue) in a dedicated [envtest](https://book.kubebuilder.io/reference/envtest.html) environment.
 
 ## MinimalKueue
 
@@ -24,6 +24,7 @@ It is designed to offer the Kueue scheduling capabilities without any additional
 ## Checker
 
 Checks the results of a performance-scheduler against a set of expected value defined as [rangespec.yaml](configs/baseline/rangespec.yaml).
+The check also fails when a class of the range spec has no results, or when the recorder dropped workload events.
 
 # Usage
 
@@ -78,6 +79,7 @@ between profiles. The files are written as `minimalkueue.cpu.001.prof`, `minimal
 Setting `SCALABILITY_KUEUE_LOGS=1` will save the logs of minimalkueue in `$(PROJECT_DIR)/artifacts/run-performance-scheduler/minimalkueue.out.log` and `$(PROJECT_DIR)/artifacts/run-performance-scheduler/minimalkueue.err.log`
 
 The `qps` and `burst` values are applied to both the runner and MinimalKueue.
+Without them, the runner uses the envtest client defaults (QPS 1000, burst 2000) and MinimalKueue uses its own (QPS 50, burst 100).
 
 Setting `SCALABILITY_SCRAPE_INTERVAL` to an interval value (e.g. `1s`) will expose the metrics of `minimalkueue` and have them collected by the scalability runner in `$(PROJECT_DIR)/artifacts/run-performance-scheduler/metricsDump.tgz` every interval.
 
