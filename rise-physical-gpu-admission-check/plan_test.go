@@ -244,3 +244,67 @@ func TestIgnoresWorkloadsWithoutCheckOrNotReserved(t *testing.T) {
 		t.Fatalf("expected no decisions, got %d", len(ds))
 	}
 }
+
+func TestPlanQueueRankOrdering(t *testing.T) {
+	// Only 4 free GPUs on dgx36 (all other nodes busy), so only one 4-GPU workload can be admitted.
+	samp := samples(map[string][]float64{
+		"kb3-a2-nv-dgx36": {0, 0, 0, 0, 70000, 70000, 70000, 70000},
+		"kb3-a2-nv-dgx37": busy(),
+		"kb3-a2-nv-dgx38": busy(),
+		"kb3-a2-nv-dgx39": busy(),
+	})
+
+	unrankedEarly := wl("unranked-early", 5000, 0, 1, 4, nil)
+	rank2Mid := wl("rank2-mid", 5000, time.Minute, 1, 4, nil)
+	rank2Mid.HasQueueRank = true
+	rank2Mid.QueueRank = 2
+	rank1Late := wl("rank1-late", 5000, 2*time.Minute, 1, 4, nil)
+	rank1Late.HasQueueRank = true
+	rank1Late.QueueRank = 1
+
+	decisions := Plan(testCfg(), []WorkloadInfo{unrankedEarly, rank2Mid, rank1Late}, nil, nodes(), samp, nil)
+	if len(decisions) != 3 {
+		t.Fatalf("expected 3 decisions, got %d", len(decisions))
+	}
+	if decisions[0].Workload.Name != "rank1-late" || !decisions[0].Ready {
+		t.Fatalf("expected rank1-late admitted first, got %+v", decisions[0])
+	}
+	if decisions[1].Workload.Name != "rank2-mid" || decisions[1].Ready {
+		t.Fatalf("expected rank2-mid second and pending, got %+v", decisions[1])
+	}
+	if decisions[2].Workload.Name != "unranked-early" || decisions[2].Ready {
+		t.Fatalf("expected unranked-early third and pending, got %+v", decisions[2])
+	}
+
+	// Higher priority still beats lower priority with rank 1.
+	lowPrioRank1 := wl("low-prio-rank1", 1000, 0, 1, 4, nil)
+	lowPrioRank1.HasQueueRank = true
+	lowPrioRank1.QueueRank = 1
+	highPrioUnranked := wl("high-prio-unranked", 5000, 5*time.Minute, 1, 4, nil)
+
+	decisions2 := Plan(testCfg(), []WorkloadInfo{lowPrioRank1, highPrioUnranked}, nil, nodes(), samp, nil)
+	if decisions2[0].Workload.Name != "high-prio-unranked" || !decisions2[0].Ready {
+		t.Fatalf("expected high-prio-unranked to beat low-prio-rank1, got %+v", decisions2[0])
+	}
+}
+
+func TestParseQueueRank(t *testing.T) {
+	cases := []struct {
+		val  string
+		want int
+		ok   bool
+	}{
+		{"1", 1, true},
+		{" 42 ", 42, true},
+		{"", 0, false},
+		{"0", 0, false},
+		{"-1", 0, false},
+		{"abc", 0, false},
+	}
+	for _, tc := range cases {
+		got, ok := parseQueueRank(map[string]string{QueueRankAnnotation: tc.val})
+		if got != tc.want || ok != tc.ok {
+			t.Fatalf("parseQueueRank(%q) = (%d, %v), want (%d, %v)", tc.val, got, ok, tc.want, tc.ok)
+		}
+	}
+}

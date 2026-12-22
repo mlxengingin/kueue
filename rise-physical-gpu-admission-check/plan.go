@@ -61,12 +61,28 @@ type CheckState struct {
 	PinnedUUIDs   map[string]string // podSet name -> nvidia.com/use-gpuuuid written by this check
 }
 
+const QueueRankAnnotation = "kueue.x-k8s.io/queue-rank"
+
+func parseQueueRank(annotations map[string]string) (int, bool) {
+	raw := strings.TrimSpace(annotations[QueueRankAnnotation])
+	if raw == "" {
+		return 0, false
+	}
+	rank, err := strconv.Atoi(raw)
+	if err != nil || rank <= 0 {
+		return 0, false
+	}
+	return rank, true
+}
+
 type WorkloadInfo struct {
 	Namespace         string
 	Name              string
 	UID               string
 	Created           time.Time
 	Priority          int32
+	HasQueueRank      bool
+	QueueRank         int
 	Active            bool
 	Finished          bool
 	QuotaReserved     bool
@@ -323,6 +339,12 @@ func Plan(cfg Config, workloads []WorkloadInfo, pods []PodInfo, nodes []NodeInfo
 		a, b := pending[i], pending[j]
 		if a.Priority != b.Priority {
 			return a.Priority > b.Priority
+		}
+		if a.HasQueueRank != b.HasQueueRank {
+			return a.HasQueueRank
+		}
+		if a.HasQueueRank && a.QueueRank != b.QueueRank {
+			return a.QueueRank < b.QueueRank
 		}
 		if !a.Created.Equal(b.Created) {
 			return a.Created.Before(b.Created)

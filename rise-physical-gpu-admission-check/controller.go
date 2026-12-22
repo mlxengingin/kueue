@@ -95,11 +95,14 @@ func convertRequirements(reqs []corev1.NodeSelectorRequirement) []LabelRequireme
 }
 
 func parseWorkload(u *unstructured.Unstructured, checkName, labelKey string) WorkloadInfo {
+	rank, hasRank := parseQueueRank(u.GetAnnotations())
 	w := WorkloadInfo{
-		Namespace: u.GetNamespace(),
-		Name:      u.GetName(),
-		UID:       string(u.GetUID()),
-		Created:   u.GetCreationTimestamp().Time,
+		Namespace:    u.GetNamespace(),
+		Name:         u.GetName(),
+		UID:          string(u.GetUID()),
+		Created:      u.GetCreationTimestamp().Time,
+		HasQueueRank: hasRank,
+		QueueRank:    rank,
 	}
 	obj := u.Object
 	if active, found, _ := unstructured.NestedBool(obj, "spec", "active"); found {
