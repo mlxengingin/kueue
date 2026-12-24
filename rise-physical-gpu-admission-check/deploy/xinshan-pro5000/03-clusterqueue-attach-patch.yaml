@@ -1,0 +1,9 @@
+# Strategic-merge patch enabling the check on ClusterQueue rise-training.
+# Kueue v1beta2 uses spec.admissionChecksStrategy.admissionChecks (the legacy
+# spec.admissionChecks field no longer exists in v1beta2).
+# Apply:
+#   kubectl patch clusterqueue rise-training --type=merge --patch-file 03-clusterqueue-attach-patch.yaml
+spec:
+  admissionChecksStrategy:
+    admissionChecks:
+      - name: rise-physical-gpu-check

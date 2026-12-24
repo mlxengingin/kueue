@@ -1,0 +1,11 @@
+# Kueue v0.21.x on the Hong Kong cluster serves only kueue.x-k8s.io/v1beta2
+# (verified: kubectl get --raw /apis/kueue.x-k8s.io -> versions [v1beta2]).
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: AdmissionCheck
+metadata:
+  name: rise-physical-gpu-check
+  labels:
+    app.kubernetes.io/managed-by: rise-training
+spec:
+  # Must not be claimed by another controller; Kueue itself does not act on it.
+  controllerName: rise.phoenix/physical-gpu

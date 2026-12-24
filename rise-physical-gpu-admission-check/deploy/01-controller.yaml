@@ -1,0 +1,132 @@
+# RISE physical-GPU Kueue AdmissionCheck controller.
+# Deploy namespace: kueue-system.
+# NOTE: the image is pulled from the Hong Kong TCR, so the namespace needs the
+# pull secret "tcr-registry". If kueue-system does not have it yet, copy it from
+# rise-training (cluster-admin):
+#   kubectl get secret tcr-registry -n rise-training -o json \
+#     | jq 'del(.metadata.namespace,.metadata.resourceVersion,.metadata.uid,.metadata.creationTimestamp,.metadata.ownerReferences,.metadata.annotations,.metadata.labels)' \
+#     | kubectl -n kueue-system apply -f -
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: kueue-gpu-admission-check
+  namespace: kueue-system
+  labels:
+    app.kubernetes.io/name: kueue-gpu-admission-check
+    app.kubernetes.io/managed-by: rise-training
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: kueue-gpu-admission-check
+  labels:
+    app.kubernetes.io/name: kueue-gpu-admission-check
+    app.kubernetes.io/managed-by: rise-training
+rules:
+  - apiGroups: [""]
+    resources: ["nodes", "pods"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["kueue.x-k8s.io"]
+    resources: ["workloads"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["kueue.x-k8s.io"]
+    resources: ["workloads/status"]
+    verbs: ["get", "patch", "update"]
+  - apiGroups: ["kueue.x-k8s.io"]
+    resources: ["admissionchecks"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["kueue.x-k8s.io"]
+    resources: ["admissionchecks/status"]
+    verbs: ["get", "patch", "update"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: kueue-gpu-admission-check
+  labels:
+    app.kubernetes.io/name: kueue-gpu-admission-check
+    app.kubernetes.io/managed-by: rise-training
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: kueue-gpu-admission-check
+subjects:
+  - kind: ServiceAccount
+    name: kueue-gpu-admission-check
+    namespace: kueue-system
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kueue-gpu-admission-check
+  namespace: kueue-system
+  labels:
+    app.kubernetes.io/name: kueue-gpu-admission-check
+    app.kubernetes.io/managed-by: rise-training
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: kueue-gpu-admission-check
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: kueue-gpu-admission-check
+    spec:
+      serviceAccountName: kueue-gpu-admission-check
+      # Prometheus/DNS timeouts were observed when the controller ran on kb3-a2-nv-dgx38;
+      # kueue-system Pods on dgx36 reach Prometheus normally. Pin the controller to dgx36.
+      nodeSelector:
+        kubernetes.io/hostname: kb3-a2-nv-dgx36
+      imagePullSecrets:
+        - name: tcr-registry
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: controller
+          image: tcr-main-hongkong.tencentcloudcr.com/rise-training/kueue-gpu-admission-check:v0.1.1
+          imagePullPolicy: IfNotPresent
+          args:
+            - --check-name=rise-physical-gpu-check
+            - --namespace=rise-training
+            - --prometheus-url=http://rancher-monitoring-prometheus.cattle-monitoring-system.svc.cluster.local:9090
+            - --prometheus-query=DCGM_FI_DEV_FB_USED
+            - --free-fb-mib=1.0
+            - --interval=10s
+            - --node-label-key=gpu-node
+            - --reservation-grace=10m
+            - --metric-max-age=5m
+            - --listen=:8080
+          ports:
+            - name: health
+              containerPort: 8080
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: health
+            initialDelaySeconds: 5
+            periodSeconds: 20
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: health
+            initialDelaySeconds: 3
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 20m
+              memory: 32Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]

@@ -1,0 +1,6 @@
+# Rollback: detach the admission check from ClusterQueue rise-training.
+# Workloads then go back to plain Kueue quota admission. The controller
+# Deployment and the AdmissionCheck object can stay (inert) or be deleted with
+# 01-controller.yaml / 02-admissioncheck.yaml.
+spec:
+  admissionChecksStrategy: null

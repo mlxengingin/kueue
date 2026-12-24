@@ -1,0 +1,11 @@
+# Requires permission to create admissionchecks.kueue.x-k8s.io (cluster-admin / ops).
+# Apply ONLY this file first; attach it to ClusterQueue rise-training afterwards with
+# 03-clusterqueue-attach-patch.yaml once the AdmissionCheck is Active=True.
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: AdmissionCheck
+metadata:
+  name: rise-physical-gpu-check
+  labels:
+    app.kubernetes.io/managed-by: rise-training
+spec:
+  controllerName: rise.phoenix/physical-gpu

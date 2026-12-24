@@ -1,0 +1,81 @@
+# RISE physical-GPU Kueue AdmissionCheck controller for Xinshan PRO5000 (TKE qGPU).
+# Image is pulled from CNB with the kueue-system pull secret kueue-cnb-registry-pull.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kueue-gpu-admission-check
+  namespace: kueue-system
+  labels:
+    app.kubernetes.io/name: kueue-gpu-admission-check
+    app.kubernetes.io/managed-by: rise-training
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: kueue-gpu-admission-check
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: kueue-gpu-admission-check
+    spec:
+      serviceAccountName: kueue-gpu-admission-check
+      imagePullSecrets:
+        - name: kueue-cnb-registry-pull
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: controller
+          image: docker.cnb.cool/maptechbj/ai/platformx/phoenix-rise:kueue-gpu-admission-check-xinshan-SHORTSHA
+          imagePullPolicy: IfNotPresent
+          args:
+            - --check-name=rise-physical-gpu-check
+            - --namespace=rise-training
+            - --cluster-queues=rise-training
+            - --prometheus-url=http://maptech-ray-prometheus.phoenix-prod.svc.cluster.local:9090
+            - --prometheus-query=DCGM_FI_DEV_FB_USED
+            # Idle PRO 5000 cards report 3-4 MiB framebuffer used; 1 MiB would mark them busy.
+            - --free-fb-mib=512
+            - --interval=10s
+            # Xinshan nodes have no gpu-node label; pin single-Pod jobs by hostname.
+            - --node-label-key=kubernetes.io/hostname
+            # TKE qGPU has no HAMi; never inject nvidia.com/use-gpuuuid.
+            - --inject-gpu-uuid-annotation=false
+            # An idle qGPU Pod (e.g. dev machine) still holds its GPU in Kubernetes.
+            - --cap-free-by-k8s-allocation=true
+            - --gpu-resources=nvidia.com/gpu=1,tke.cloud.tencent.com/qgpu-core=100
+            - --reservation-grace=10m
+            - --metric-max-age=5m
+            - --listen=:8080
+          ports:
+            - name: health
+              containerPort: 8080
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: health
+            initialDelaySeconds: 5
+            periodSeconds: 20
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: health
+            initialDelaySeconds: 3
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 20m
+              memory: 32Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
