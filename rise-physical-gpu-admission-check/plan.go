@@ -93,8 +93,10 @@ type WorkloadInfo struct {
 	Admitted          bool
 	AdmissionReserved bool
 	ClusterQueue      string
-	PodSets           []PodSetInfo
-	Check             *CheckState // nil when the workload does not reference our check
+	// RequeueAt is status.requeueState.requeueAt (backoff); zero when unset.
+	RequeueAt time.Time
+	PodSets   []PodSetInfo
+	Check     *CheckState // nil when the workload does not reference our check
 }
 
 func (w WorkloadInfo) Key() string { return w.Namespace + "/" + w.Name }
@@ -160,7 +162,17 @@ type Decision struct {
 	Ready         bool
 	Message       string
 	PodSetUpdates []PodSetUpdate
+	// Retry asks Kueue to release this workload's quota reservation (AdmissionCheck
+	// state Retry) and reconsider it after RequeueAfterSeconds, so that queued
+	// workloads behind it that physically fit the idle GPUs can be admitted
+	// (资源空闲优先). Kueue resets the check to Pending after the eviction.
+	Retry               bool
+	RequeueAfterSeconds int32
 }
+
+// IdleFirstRequeueSeconds is the backoff applied to a quota-reserving workload that
+// cannot physically fit while another queued workload can use the idle GPUs.
+const IdleFirstRequeueSeconds int32 = 30
 
 type PodSetUpdate struct {
 	Name         string            `json:"name"`
@@ -397,7 +409,78 @@ func Plan(cfg Config, workloads []WorkloadInfo, pods []PodInfo, nodes []NodeInfo
 		decisions = append(decisions, d)
 	}
 	_ = snapshot
+	applyIdleFirstYield(cfg, workloads, ns, unpinnedPool, uuidReserved, decisions, promErr)
 	return decisions
+}
+
+func sameQueue(a, b *WorkloadInfo) bool {
+	return a.ClusterQueue == "" || b.ClusterQueue == "" || a.ClusterQueue == b.ClusterQueue
+}
+
+// applyIdleFirstYield implements 资源空闲优先: a workload that holds a quota
+// reservation but cannot physically fit on any node right now must not block
+// queued workloads that CAN use the currently idle physical GPUs. Such a
+// workload yields its reservation via AdmissionCheck Retry with a backoff, and
+// Kueue (BestEffortFIFO) then reserves quota for the next workload in
+// priority + queue-rank + FIFO order that fits the quota; the physical check
+// admits it if it physically fits.
+//
+// A workload yields only when some other queued (not quota-reserved, not
+// admitted) GPU workload can physically fit now. If no
+// queued workload can use the idle GPUs, it stays Pending and keeps its
+// reservation (no churn). Once the reservation is released, Kueue re-assigns
+// quota strictly in priority + queue-rank + FIFO order.
+//
+// GPU counts are already normalized to whole GPUs by the controller (nvidia.com/gpu,
+// or TKE qgpu-core / 100), and when CapByK8sAllocation is enabled ns already reflects
+// GPUs held by Kubernetes (e.g. idle TKE qGPU dev machines), so the fit check of the
+// queued workloads uses the same Xinshan-specific view as the admission decision.
+func applyIdleFirstYield(cfg Config, workloads []WorkloadInfo, ns map[string]*nodeState, unpinnedPool int, uuidReserved map[string]bool, decisions []Decision, promErr error) {
+	if promErr != nil || len(ns) == 0 {
+		return
+	}
+	for i := range decisions {
+		d := &decisions[i]
+		w := &d.Workload
+		if d.Ready || w.TotalGPUs() == 0 {
+			continue
+		}
+		var fitNames []string
+		for j := range workloads {
+			o := &workloads[j]
+			if o.Key() == w.Key() || !o.Active || o.Finished || o.Admitted || o.QuotaReserved {
+				continue
+			}
+			if o.TotalGPUs() == 0 || !sameQueue(w, o) {
+				continue
+			}
+			if !o.RequeueAt.IsZero() && o.RequeueAt.After(cfg.Now) {
+				continue // still in backoff, cannot be admitted now
+			}
+			if workloadFitsNow(cfg, o, ns, unpinnedPool, uuidReserved) {
+				fitNames = append(fitNames, o.Name)
+			}
+		}
+		if len(fitNames) == 0 {
+			continue
+		}
+		sort.Strings(fitNames)
+		d.Retry = true
+		d.RequeueAfterSeconds = IdleFirstRequeueSeconds
+		d.Message = fmt.Sprintf("%s；资源空闲优先：暂让出配额 %d 秒，排队中可放入当前空闲卡的任务 %s 按优先级和顺序优先准入",
+			d.Message, IdleFirstRequeueSeconds, strings.Join(fitNames, ","))
+	}
+}
+
+// workloadFitsNow reports whether w could be placed on the currently effective
+// free physical GPUs, without mutating shared reservation state.
+func workloadFitsNow(cfg Config, w *WorkloadInfo, ns map[string]*nodeState, unpinnedPool int, uuidReserved map[string]bool) bool {
+	uuids := make(map[string]bool, len(uuidReserved))
+	for k, v := range uuidReserved {
+		uuids[k] = v
+	}
+	ok, _, _, _ := evaluate(cfg, w, ns, unpinnedPool, uuids)
+	return ok
 }
 
 // capByK8sAllocation lowers each node's physically free GPU count to the number of GPUs
