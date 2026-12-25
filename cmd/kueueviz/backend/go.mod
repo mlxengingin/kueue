@@ -4,7 +4,7 @@ go 1.27.0
 
 require (
 	github.com/bep/debounce v1.2.1
-	github.com/gin-contrib/cors v1.7.11
+	github.com/gin-contrib/cors v1.7.12
 	github.com/gin-gonic/gin v1.12.0
 	github.com/go-logr/logr v1.4.4
 	github.com/google/go-cmp v0.7.0
@@ -17,7 +17,7 @@ require (
 	k8s.io/apimachinery v0.37.4
 	k8s.io/client-go v0.37.4
 	sigs.k8s.io/controller-runtime v0.25.3
-	sigs.k8s.io/kueue v0.21.1
+	sigs.k8s.io/kueue v0.21.2
 	sigs.k8s.io/yaml v1.6.0
 )
 
