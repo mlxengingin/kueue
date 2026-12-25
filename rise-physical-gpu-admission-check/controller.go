@@ -120,6 +120,11 @@ func parseWorkload(u *unstructured.Unstructured, checkName, labelKey string) Wor
 	if w.ClusterQueue == "" {
 		w.ClusterQueue, _, _ = unstructured.NestedString(obj, "spec", "queueName")
 	}
+	if ra, found, _ := unstructured.NestedString(obj, "status", "requeueState", "requeueAt"); found && ra != "" {
+		if t, err := time.Parse(time.RFC3339, ra); err == nil {
+			w.RequeueAt = t
+		}
+	}
 	_, hasAdm, _ := unstructured.NestedMap(obj, "status", "admission")
 	w.AdmissionReserved = hasAdm
 
@@ -282,9 +287,16 @@ func (c *Controller) patchCheck(ctx context.Context, u *unstructured.Unstructure
 	state := "Pending"
 	if d.Ready {
 		state = "Ready"
+	} else if d.Retry {
+		state = "Retry"
 	}
 	curState, _ := cur["state"].(string)
 	curMsg, _ := cur["message"].(string)
+	if curState == "Retry" && state != "Ready" {
+		// Kueue has not processed the Retry yet (it evicts the workload and resets
+		// the check to Pending). Do not overwrite it back to Pending.
+		return nil
+	}
 	if curState == state && curMsg == d.Message {
 		return nil
 	}
@@ -292,6 +304,9 @@ func (c *Controller) patchCheck(ctx context.Context, u *unstructured.Unstructure
 		"name":    c.cfg.CheckName,
 		"state":   state,
 		"message": d.Message,
+	}
+	if state == "Retry" {
+		entry["requeueAfterSeconds"] = int64(d.RequeueAfterSeconds)
 	}
 	ltt, _ := cur["lastTransitionTime"].(string)
 	if curState != state || ltt == "" {
@@ -384,10 +399,12 @@ func (c *Controller) RunOnce(ctx context.Context) roundStats {
 			log.Printf("workload %s: update admission check failed: %v", d.Workload.Key(), err)
 			continue
 		}
-		if prev == nil || prev.Message != d.Message || (prev.State == "Ready") != d.Ready {
+		if prev == nil || prev.Message != d.Message || (prev.State == "Ready") != d.Ready || (d.Retry && prev.State != "Retry") {
 			state := "Pending"
 			if d.Ready {
 				state = "Ready"
+			} else if d.Retry {
+				state = "Retry"
 			}
 			log.Printf("workload %s priority=%d gpus=%d -> %s: %s", d.Workload.Key(), d.Workload.Priority, d.Workload.TotalGPUs(), state, d.Message)
 		}
