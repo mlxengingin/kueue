@@ -67,6 +67,84 @@ type CheckState struct {
 
 const QueueRankAnnotation = "kueue.x-k8s.io/queue-rank"
 
+const (
+	// StrictHeadOfLineAnnotation marks a Workload approved by a RISE administrator
+	// to wait at the strict head of the queue without yielding quota or allowing
+	// smaller workloads to cut in line (独占排头 / 禁止插队).
+	StrictHeadOfLineAnnotation   = "rise.phoenix/strict-head-of-line"
+	StrictHeadOfLineAtAnnotation = "rise.phoenix/strict-head-of-line-at"
+)
+
+// StrictHeadBlockedRequeueSeconds is the backoff applied to non-head workloads
+// when an approved strict-head-of-line workload is waiting for physical GPUs.
+const StrictHeadBlockedRequeueSeconds int32 = 15
+
+func parseStrictHeadOfLine(annotations map[string]string) (bool, time.Time) {
+	if !strings.EqualFold(strings.TrimSpace(annotations[StrictHeadOfLineAnnotation]), "true") {
+		return false, time.Time{}
+	}
+	raw := strings.TrimSpace(annotations[StrictHeadOfLineAtAnnotation])
+	if raw == "" {
+		return true, time.Time{}
+	}
+	if t, err := time.Parse(time.RFC3339Nano, raw); err == nil {
+		return true, t
+	}
+	if t, err := time.Parse(time.RFC3339, raw); err == nil {
+		return true, t
+	}
+	return true, time.Time{}
+}
+
+func strictHeadBefore(a, b *WorkloadInfo) bool {
+	aHasAt := !a.StrictHeadOfLineAt.IsZero()
+	bHasAt := !b.StrictHeadOfLineAt.IsZero()
+	if aHasAt != bHasAt {
+		return aHasAt
+	}
+	if aHasAt && !a.StrictHeadOfLineAt.Equal(b.StrictHeadOfLineAt) {
+		return a.StrictHeadOfLineAt.Before(b.StrictHeadOfLineAt)
+	}
+	if !a.Created.Equal(b.Created) {
+		return a.Created.Before(b.Created)
+	}
+	return a.Key() < b.Key()
+}
+
+func activeStrictHeadForQueue(workloads []WorkloadInfo, queue string) *WorkloadInfo {
+	var head *WorkloadInfo
+	probe := &WorkloadInfo{ClusterQueue: queue}
+	for i := range workloads {
+		w := &workloads[i]
+		if !w.StrictHeadOfLine || !w.Active || w.Finished || w.Admitted {
+			continue
+		}
+		if w.TotalGPUs() <= 0 {
+			continue
+		}
+		if !sameQueue(probe, w) {
+			continue
+		}
+		if head == nil || strictHeadBefore(w, head) {
+			head = w
+		}
+	}
+	return head
+}
+
+func formatGPUDemand(w *WorkloadInfo) string {
+	var parts []string
+	for _, ps := range w.PodSets {
+		if ps.Count > 0 && ps.GPUsPerPod > 0 {
+			parts = append(parts, fmt.Sprintf("%d×%d 卡", ps.Count, ps.GPUsPerPod))
+		}
+	}
+	if len(parts) == 0 {
+		return fmt.Sprintf("%d 卡", w.TotalGPUs())
+	}
+	return strings.Join(parts, "+")
+}
+
 func parseQueueRank(annotations map[string]string) (int, bool) {
 	raw := strings.TrimSpace(annotations[QueueRankAnnotation])
 	if raw == "" {
@@ -80,19 +158,21 @@ func parseQueueRank(annotations map[string]string) (int, bool) {
 }
 
 type WorkloadInfo struct {
-	Namespace         string
-	Name              string
-	UID               string
-	Created           time.Time
-	Priority          int32
-	HasQueueRank      bool
-	QueueRank         int
-	Active            bool
-	Finished          bool
-	QuotaReserved     bool
-	Admitted          bool
-	AdmissionReserved bool
-	ClusterQueue      string
+	Namespace          string
+	Name               string
+	UID                string
+	Created            time.Time
+	Priority           int32
+	HasQueueRank       bool
+	QueueRank          int
+	StrictHeadOfLine   bool
+	StrictHeadOfLineAt time.Time
+	Active             bool
+	Finished           bool
+	QuotaReserved      bool
+	Admitted           bool
+	AdmissionReserved  bool
+	ClusterQueue       string
 	// RequeueAt is status.requeueState.requeueAt (backoff); zero when unset.
 	RequeueAt time.Time
 	PodSets   []PodSetInfo
@@ -364,6 +444,12 @@ func Plan(cfg Config, workloads []WorkloadInfo, pods []PodInfo, nodes []NodeInfo
 	}
 	sort.SliceStable(pending, func(i, j int) bool {
 		a, b := pending[i], pending[j]
+		if a.StrictHeadOfLine != b.StrictHeadOfLine {
+			return a.StrictHeadOfLine
+		}
+		if a.StrictHeadOfLine && b.StrictHeadOfLine {
+			return strictHeadBefore(a, b)
+		}
 		if a.Priority != b.Priority {
 			return a.Priority > b.Priority
 		}
@@ -389,6 +475,15 @@ func Plan(cfg Config, workloads []WorkloadInfo, pods []PodInfo, nodes []NodeInfo
 			decisions = append(decisions, d)
 			continue
 		}
+		headStrict := activeStrictHeadForQueue(workloads, w.ClusterQueue)
+		if headStrict != nil && w.Key() != headStrict.Key() {
+			d.Ready = false
+			d.Retry = true
+			d.RequeueAfterSeconds = StrictHeadBlockedRequeueSeconds
+			d.Message = fmt.Sprintf("存在管理员审批通过的独占排头任务（%s）正在等待资源，暂不允许插队", headStrict.Name)
+			decisions = append(decisions, d)
+			continue
+		}
 		if promErr != nil {
 			d.Message = fmt.Sprintf("Prometheus 查询失败，暂不放行（fail-closed）：%v", promErr)
 			decisions = append(decisions, d)
@@ -405,6 +500,8 @@ func Plan(cfg Config, workloads []WorkloadInfo, pods []PodInfo, nodes []NodeInfo
 			for node, g := range reserves {
 				ns[node].reserved += g
 			}
+		} else if headStrict != nil && w.Key() == headStrict.Key() {
+			d.Message = fmt.Sprintf("管理员已审批独占排头，正在等待物理空闲 GPU 凑齐（需 %s），已禁止其他任务插队；%s", formatGPUDemand(w), msg)
 		}
 		decisions = append(decisions, d)
 	}
@@ -442,7 +539,10 @@ func applyIdleFirstYield(cfg Config, workloads []WorkloadInfo, ns map[string]*no
 	for i := range decisions {
 		d := &decisions[i]
 		w := &d.Workload
-		if d.Ready || w.TotalGPUs() == 0 {
+		if d.Ready || d.Retry || w.TotalGPUs() == 0 || w.StrictHeadOfLine {
+			continue
+		}
+		if activeStrictHeadForQueue(workloads, w.ClusterQueue) != nil {
 			continue
 		}
 		var fitNames []string
