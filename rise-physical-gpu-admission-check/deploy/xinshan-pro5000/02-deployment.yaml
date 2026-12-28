@@ -31,7 +31,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: controller
-          image: docker.cnb.cool/maptechbj/ai/platformx/phoenix-rise:kueue-gpu-admission-check-xinshan-83e5a05
+          image: docker.cnb.cool/maptechbj/ai/platformx/phoenix-rise:kueue-gpu-admission-check-xinshan-8913a11
           imagePullPolicy: IfNotPresent
           args:
             - --check-name=rise-physical-gpu-check
