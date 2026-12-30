@@ -164,6 +164,11 @@ func parseWorkload(u *unstructured.Unstructured, checkName, labelKey string) Wor
 		StrictHeadOfLine:   strictHead,
 		StrictHeadOfLineAt: strictHeadAt,
 	}
+	for _, ref := range u.GetOwnerReferences() {
+		if ref.Kind == "Pod" && ref.Name != "" {
+			w.OwnerPodNames = append(w.OwnerPodNames, ref.Name)
+		}
+	}
 	obj := u.Object
 	if active, found, _ := unstructured.NestedBool(obj, "spec", "active"); found {
 		w.Active = active
@@ -266,15 +271,17 @@ func parseWorkload(u *unstructured.Unstructured, checkName, labelKey string) Wor
 
 func parsePod(p *corev1.Pod) PodInfo {
 	pi := PodInfo{
-		Namespace:    p.Namespace,
-		Name:         p.Name,
-		UID:          string(p.UID),
-		WorkloadName: p.Labels[workloadLabel],
-		NodeName:     p.Spec.NodeName,
-		Phase:        string(p.Status.Phase),
-		GPUs:         podSpecGPUs(&p.Spec),
-		Created:      p.CreationTimestamp.Time,
-		Deleting:     p.DeletionTimestamp != nil,
+		Namespace:       p.Namespace,
+		Name:            p.Name,
+		UID:             string(p.UID),
+		WorkloadName:    p.Labels[workloadLabel],
+		NodeName:        p.Spec.NodeName,
+		Phase:           string(p.Status.Phase),
+		GPUs:            podSpecGPUs(&p.Spec),
+		Created:         p.CreationTimestamp.Time,
+		Deleting:        p.DeletionTimestamp != nil,
+		SchedulingGated: len(p.Spec.SchedulingGates) > 0,
+		NodeSelector:    p.Spec.NodeSelector,
 	}
 	if pi.WorkloadName == "" {
 		pi.WorkloadName = p.Annotations[workloadLabel]

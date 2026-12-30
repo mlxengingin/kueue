@@ -174,9 +174,10 @@ type WorkloadInfo struct {
 	AdmissionReserved  bool
 	ClusterQueue       string
 	// RequeueAt is status.requeueState.requeueAt (backoff); zero when unset.
-	RequeueAt time.Time
-	PodSets   []PodSetInfo
-	Check     *CheckState // nil when the workload does not reference our check
+	RequeueAt     time.Time
+	OwnerPodNames []string // Pod names from metadata.ownerReferences (e.g. Kueue Pod/Deployment workloads)
+	PodSets       []PodSetInfo
+	Check         *CheckState // nil when the workload does not reference our check
 }
 
 func (w WorkloadInfo) Key() string { return w.Namespace + "/" + w.Name }
@@ -191,18 +192,20 @@ func (w WorkloadInfo) TotalGPUs() int {
 
 // PodInfo is the GPU-relevant subset of a Pod.
 type PodInfo struct {
-	Namespace    string
-	Name         string
-	UID          string
-	WorkloadName string // kueue.x-k8s.io/workload label, if any
-	NodeName     string
-	Phase        string
-	GPUs         int
-	Created      time.Time
-	StartedAt    time.Time // when the pod became Running (zero if unknown)
-	UseGPUUUIDs  []string  // nvidia.com/use-gpuuuid annotation of the Pod, if any
-	FinishedAt   time.Time
-	Deleting     bool
+	Namespace       string
+	Name            string
+	UID             string
+	WorkloadName    string // kueue.x-k8s.io/workload label, if any
+	NodeName        string
+	Phase           string
+	GPUs            int
+	Created         time.Time
+	StartedAt       time.Time // when the pod became Running (zero if unknown)
+	UseGPUUUIDs     []string  // nvidia.com/use-gpuuuid annotation of the Pod, if any
+	FinishedAt      time.Time
+	Deleting        bool
+	SchedulingGated bool              // len(spec.schedulingGates) > 0 (e.g. Kueue admission gate)
+	NodeSelector    map[string]string // spec.nodeSelector, if any
 }
 
 // GPUSample is one DCGM_FI_DEV_FB_USED series.
@@ -298,10 +301,21 @@ func Plan(cfg Config, workloads []WorkloadInfo, pods []PodInfo, nodes []NodeInfo
 		capByK8sAllocation(ns, pods)
 	}
 
-	// Workload index by namespace/name.
+	// Workload index by namespace/name and owning Pod (for Kueue Pod/Deployment workloads).
 	wlByKey := map[string]*WorkloadInfo{}
+	ownerPodToWl := map[string]string{}
 	for i := range workloads {
-		wlByKey[workloads[i].Key()] = &workloads[i]
+		w := &workloads[i]
+		wlByKey[w.Key()] = w
+		for _, podName := range w.OwnerPodNames {
+			if podName != "" {
+				ownerPodToWl[w.Namespace+"/"+podName] = w.Key()
+			}
+		}
+	}
+	workloadHandledByReleaseLoop := func(wl *WorkloadInfo) bool {
+		return wl != nil && wl.Check != nil && wl.Check.State == "Ready" &&
+			wl.Active && !wl.Finished && (wl.AdmissionReserved || wl.Admitted)
 	}
 
 	// 1) Reservations from GPU pods not yet visible in Prometheus.
@@ -332,17 +346,44 @@ func Plan(cfg Config, workloads []WorkloadInfo, pods []PodInfo, nodes []NodeInfo
 	podsByWorkload := map[string][]PodInfo{}
 	unpinnedPool := 0
 	for _, p := range pods {
+		wlKey := ""
 		if p.WorkloadName != "" {
-			k := p.Namespace + "/" + p.WorkloadName
-			podsByWorkload[k] = append(podsByWorkload[k], p)
+			wlKey = p.Namespace + "/" + p.WorkloadName
+		} else if k, ok := ownerPodToWl[p.Namespace+"/"+p.Name]; ok {
+			wlKey = k
+		}
+		if wlKey != "" {
+			podsByWorkload[wlKey] = append(podsByWorkload[wlKey], p)
 		}
 		if p.GPUs <= 0 || !podActive(p) {
 			continue
 		}
 		if p.NodeName == "" {
-			if p.WorkloadName != "" && len(p.UseGPUUUIDs) > 0 {
-				if wl := wlByKey[p.Namespace+"/"+p.WorkloadName]; wl != nil && wl.Check != nil {
-					reserveUUIDs(wl, p.UseGPUUUIDs)
+			// Pods blocked by schedulingGates (e.g. Kueue's kueue.x-k8s.io/admission on
+			// Deployment/Pod dev-machines) or already being deleted cannot be scheduled yet
+			// and must not reserve GPUs in unpinnedPool (which would self-deadlock).
+			if p.SchedulingGated || p.Deleting {
+				continue
+			}
+			if wlKey != "" {
+				if wl := wlByKey[wlKey]; wl != nil {
+					if len(p.UseGPUUUIDs) > 0 && wl.Check != nil {
+						reserveUUIDs(wl, p.UseGPUUUIDs)
+						continue
+					}
+					if workloadHandledByReleaseLoop(wl) {
+						// Step 2 already accounts for this Ready workload's unscheduled pods
+						// (pinned to its chosen node when known, or unpinnedPool otherwise).
+						continue
+					}
+					if wl.Finished || !wl.Active || (!wl.Admitted && (wl.Check == nil || wl.Check.State != "Ready")) {
+						continue
+					}
+				}
+			}
+			if v := p.NodeSelector[cfg.NodeLabelKey]; v != "" {
+				if n := nodeByLabel(ns, cfg, v); n != nil {
+					n.reserved += p.GPUs
 					continue
 				}
 			}
@@ -352,8 +393,8 @@ func Plan(cfg Config, workloads []WorkloadInfo, pods []PodInfo, nodes []NodeInfo
 		if podReserves(cfg, p) {
 			// A young scheduled Pod whose workload was released with specific UUIDs on this
 			// node: reserve exactly those UUIDs instead of a node-level count.
-			if p.WorkloadName != "" {
-				k := p.Namespace + "/" + p.WorkloadName
+			if wlKey != "" {
+				k := wlKey
 				if uuidReservedNodes[k][p.NodeName] {
 					continue
 				}
